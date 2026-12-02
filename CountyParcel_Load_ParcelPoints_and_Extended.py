@@ -16,17 +16,18 @@ arcpy.env.workspace = inWorkspace
 
 # Specify the name of the new version and the parent version
 new_version_name = "Parcel_Point_Update_" + strftime("%Y-%m-%d")
-new_version_name = "Parcel_Update_2026-10-23"
+#new_version_name = "Parcel_Update_2026-11-10"
 parent_version = "SDE.DEFAULT"
 version_name_full = "SDE." + new_version_name
 version_list = arcpy.da.ListVersions(inWorkspace)
-version_exists = False
+version_exists = any(version.name == version_name_full for version in version_list)
 
-
-for version in version_list:
-    if version.name == version_name_full:
-        version_exists = True
-        break
+# Create the version if it does not exist yet (an existing one from earlier today is reused)
+if version_exists:
+    print(f"Version {version_name_full} already exists, using it")
+else:
+    arcpy.CreateVersion_management(inWorkspace, parent_version, new_version_name, "PUBLIC")
+    print(f"Created version {version_name_full}")
 
 
 # Create Local Database Connection
@@ -77,8 +78,23 @@ edit.startEditing(False, True)
 #Delete all the rows in points_fc_path
 arcpy.DeleteRows_management(old_fc)
 
+#ADF 12/1/26 - Parcel_points was not being updated in staging. Going to create that here
+if arcpy.Exists(new_points_fc):
+    arcpy.management.Delete(new_points_fc)
+
+#Recreate new_points_fc off of Parcel_Master in SDE
+# (default version of the master, same as the Parcel_Master the other scripts read; one point inside each parcel)
+parcel_master_fc = os.path.join(inWorkspace, "SDE.Parcels", "SDE.Parcel_Master")
+arcpy.management.FeatureToPoint(parcel_master_fc, new_points_fc, "INSIDE")
+
 # Selet the Parcel_points where Within_TRPA_BNDY = 1
-temp_layer = arcpy.SelectLayerByAttribute_management(new_points_fc,"NEW_SELECTION", "Within_TRPA_BNDY = 1")
+# (only if Parcel_Master carries that field; the master only holds parcels inside the boundary otherwise)
+boundary_field = next((f.name for f in arcpy.ListFields(new_points_fc) if f.name.upper() == "WITHIN_TRPA_BNDY"), None)
+if boundary_field:
+    temp_layer = arcpy.SelectLayerByAttribute_management(new_points_fc,"NEW_SELECTION", f"{boundary_field} = 1")
+else:
+    print("Parcel_Master has no WITHIN_TRPA_BNDY field, so every point is appended")
+    temp_layer = new_points_fc
 
 # Append the selected points to the ParcelPoints
 arcpy.Append_management(temp_layer, old_fc, "NO_TEST")
