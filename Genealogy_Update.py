@@ -12,6 +12,8 @@ Run this before Parcel_History_Attributed_Update.py.
 A write run that appends keeps its backup and its genealogy_new_pairs_*_written_*
 file under time-stamped names, which later runs never overwrite.
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import logging
@@ -30,11 +32,13 @@ from parcel_history_lib import (
     drop_known_pairs,
     filter_pairs,
     find_unpaired,
+    first_few,
     get_logger,
     select_change_sets,
     send_email,
 )
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 YEAR = 2026
 PREVIOUS_YEAR = YEAR - 1
 START_DATE = datetime.date(YEAR, 1, 1)
@@ -45,7 +49,8 @@ VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
 HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
 PARCEL_HISTORY = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History"
-TABULAR_SDE = "db_connections/ConnectionFile_Tabular.sde"
+TABULAR_SDE = os.path.join(SCRIPT_DIR, "db_connections", "ConnectionFile_Tabular.sde")
+OUT_DIR = os.path.join(SCRIPT_DIR, "outputs")
 LOG_TABLE_NAME = "Parcel_APN_NewOld"
 # Name not confirmed; if it is wrong, the startup check lists the candidates.
 GENEALOGY_TABLE_NAME = "Tahoe_APN_Genealogy"
@@ -58,6 +63,8 @@ log = logging.getLogger("Genealogy_Update")
 
 def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
     """Full path of the table called name, ignoring any database and owner prefix."""
+    if not arcpy.Exists(workspace):
+        raise SystemExit(f"Connection file not found: {workspace}")
     with arcpy.EnvManager(workspace=workspace):
         tables = arcpy.ListTables() or []
     candidates = [t for t in tables if "geneal" in t.lower()]
@@ -66,6 +73,9 @@ def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
     matches = [t for t in tables if t.split(".")[-1].lower() == name.lower()]
     if not matches:
         raise SystemExit(f"Table {name} not found. {listing}")
+    if len(matches) > 1:
+        raise SystemExit(f"More than one table in {workspace} is called {name}: "
+                         f"{', '.join(matches)}")
     path = os.path.join(workspace, matches[0])
 
     fields = {f.name.lower() for f in arcpy.ListFields(path)}
@@ -148,11 +158,53 @@ def backup_table(table: str, out_csv: str) -> int:
     return len(df)
 
 
+def check_text_lengths(table: str, rows_df: pd.DataFrame) -> None:
+    """Stop if a value to be appended is too long for its text field."""
+    lengths = {f.name.lower(): f.length for f in arcpy.ListFields(table) if f.type == "String"}
+    problems = []
+    for column in GENEALOGY_COLUMNS:
+        values = [str(value) for value in rows_df[column] if not pd.isna(value)]
+        longest = max(values, key=len, default="")
+        if column in lengths and len(longest) > lengths[column]:
+            problems.append(f"{column} holds {lengths[column]} characters, "
+                            f"too few for '{longest}'")
+    if problems:
+        raise SystemExit("Nothing was written. Values do not fit the genealogy table: "
+                         + "; ".join(problems))
+
+
 def append_rows(table: str, rows_df: pd.DataFrame) -> int:
     with arcpy.da.InsertCursor(table, GENEALOGY_COLUMNS) as cursor:
         for row in rows_df[GENEALOGY_COLUMNS].itertuples(index=False, name=None):
             cursor.insertRow([None if pd.isna(value) else value for value in row])
     return len(rows_df)
+
+
+def check_appended(table: str, rows_df: pd.DataFrame, rows_before: int) -> None:
+    """Raise unless the table gained exactly the appended rows."""
+    saved = table_to_df(table, ["apn_old", "apn_new"])
+    expected = rows_before + len(rows_df)
+    if len(saved) != expected:
+        raise RuntimeError(f"{table} has {len(saved)} rows after the append; expected {expected}.")
+    pairs = set(zip(saved["apn_old"].map(clean_apn), saved["apn_new"].map(clean_apn)))
+    missing = [f"{old} to {new}" for old, new in zip(rows_df["apn_old"], rows_df["apn_new"])
+               if (clean_apn(old), clean_apn(new)) not in pairs]
+    if missing:
+        raise RuntimeError(f"{len(missing)} appended pairs are not in {table}: "
+                           f"{first_few(missing, 10)}.")
+
+
+def append_and_check(table: str, rows_df: pd.DataFrame, rows_before: int,
+                     written_csv: str) -> int:
+    """Append the rows and confirm that they arrived; return the number appended."""
+    try:
+        appended = append_rows(table, rows_df)
+        check_appended(table, rows_df, rows_before)
+    except BaseException:
+        log.error("The append did not finish cleanly. %s may hold some of the rows in %s. "
+                  "Compare the two before any rerun.", table, written_csv)
+        raise
+    return appended
 
 
 def _with_suffix(csv_path: str, suffix: str) -> str:
@@ -168,7 +220,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
         "PARCEL_HISTORY": PARCEL_HISTORY,
         "TABULAR_SDE": TABULAR_SDE,
         "SCRATCH_GDB": SCRATCH_GDB,
-        "OUT_DIR": "outputs",
+        "OUT_DIR": OUT_DIR,
         **(paths or {}),
     }
     master = config["PARCEL_MASTER"]
@@ -187,7 +239,11 @@ def run(write: bool, paths: dict | None = None) -> dict:
     genealogy_table = resolve_table(tabular, GENEALOGY_TABLE_NAME, GENEALOGY_COLUMNS)
 
     apns_prev = read_apn_set(history, f"YEAR = {PREVIOUS_YEAR}")
+    if not apns_prev:
+        raise SystemExit(f"No APNs found for {PREVIOUS_YEAR} in {history}. Nothing was written.")
     apns_master = read_apn_set(master)
+    if not apns_master:
+        raise SystemExit(f"No APNs found in Parcel_Master ({master}). Nothing was written.")
     retired, new = select_change_sets(
         table_to_df(log_table, ["APN", "Status", "DiscoveryDate"]),
         apns_prev, apns_master, START_DATE)
@@ -202,17 +258,19 @@ def run(write: bool, paths: dict | None = None) -> dict:
         missing -= export_by_apn(config["PARCEL_HISTORY"], missing, fallback_fc)
         arcpy.management.Append(fallback_fc, retired_fc, "NO_TEST")
     if missing:
-        log.warning("No geometry found for %d retired APNs", len(missing))
+        log.warning("No geometry found for %d retired APNs: %s",
+                    len(missing), first_few(sorted(missing), 50))
 
     new_fc = os.path.join(scratch, "gen_new")
     missing_new = set(new) - export_by_apn(master, set(new), new_fc)
     if missing_new:
-        log.warning("No geometry found for %d new APNs", len(missing_new))
+        log.warning("No geometry found for %d new APNs: %s",
+                    len(missing_new), first_few(sorted(missing_new), 50))
 
     pairs = filter_pairs(compute_overlaps(retired_fc, new_fc), OVERLAP_THRESHOLD)
     rows = build_table_rows(
         classify_events(pairs), retired, apns_prev, apns_master,
-        read_el_dorado_apns(history, PREVIOUS_YEAR), run_date, YEAR)
+        read_el_dorado_apns(history, PREVIOUS_YEAR), run_date, YEAR, new)
 
     with arcpy.da.SearchCursor(genealogy_table, ["apn_old", "apn_new"]) as cursor:
         known = {(clean_apn(old), clean_apn(new_apn)) for old, new_apn in cursor}
@@ -229,15 +287,18 @@ def run(write: bool, paths: dict | None = None) -> dict:
         rows.to_csv(pairs_csv, index=False)
         log.info("Wrote %s", pairs_csv)
     else:
+        check_text_lengths(genealogy_table, rows)
         # These two files are the undo record, so they are time stamped and never
         # overwritten. Both are on disk before the first row is inserted.
         stamp = datetime.datetime.now().strftime("%H%M%S")
         backup_csv = _with_suffix(out_path("genealogy_table_backup"), stamp)
-        log.info("Backed up %d rows to %s", backup_table(genealogy_table, backup_csv), backup_csv)
+        rows_before = backup_table(genealogy_table, backup_csv)
+        log.info("Backed up %d rows to %s", rows_before, backup_csv)
         written_csv = _with_suffix(pairs_csv, f"written_{stamp}")
         rows.to_csv(written_csv, index=False, mode="x")
         log.info("Wrote %s", written_csv)
-        log.info("Appended %d rows to %s", append_rows(genealogy_table, rows), genealogy_table)
+        appended = append_and_check(genealogy_table, rows, rows_before, written_csv)
+        log.info("Appended %d rows to %s", appended, genealogy_table)
 
     return {"retired": len(retired), "new": len(new), "pairs_found": len(pairs),
             "pairs_added": len(rows), "unpaired": len(unpaired), "written": wrote}

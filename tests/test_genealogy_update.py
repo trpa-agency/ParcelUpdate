@@ -1,5 +1,5 @@
 import datetime as dt
-import pathlib, time
+import logging, os, pathlib, time
 import arcpy, pandas as pd, pytest
 import parcel_history_lib as lib
 import Genealogy_Update as gu
@@ -66,6 +66,8 @@ def test_second_write_keeps_first_files(world):
     written = sorted(out.glob("genealogy_new_pairs_*_written_*.csv"))
     assert [len(pd.read_csv(f)) for f in written] == [4, 1]
     assert first_backup.read_bytes() == first_contents
+    second_backup = sorted(out.glob("genealogy_table_backup_*.csv"))[1]
+    assert len(pd.read_csv(second_backup)) == 4      # the rows the first run appended
 
 def test_dry_run_writes_csv_but_not_table(world):
     result = gu.run(write=False, paths=world)
@@ -84,7 +86,10 @@ def test_write_appends_expected_pairs(world):
         ("S", "S2", "split", 0, None)]
 
 def test_rerun_adds_nothing(world):
-    gu.run(write=True, paths=world)
+    # A is already paired, with padded APNs, so only the other three are added.
+    with arcpy.da.InsertCursor(world["TABULAR_SDE"] + "/Tahoe_APN_Genealogy", ["apn_old", "apn_new"]) as cursor:
+        cursor.insertRow((" A ", "A2  "))
+    assert gu.run(write=True, paths=world)["pairs_added"] == 3
     second = gu.run(write=True, paths=world)
     assert second["pairs_added"] == 0 and len(table_pairs(world)) == 4
 
@@ -103,3 +108,67 @@ def test_resolve_table_lists_candidates(gdb, make_table):
     with pytest.raises(SystemExit) as e:
         gu.resolve_table(gdb, "Tahoe_APN_Genealogy", ["apn_old"])
     assert "Parcel_Genealogy_Other" in str(e.value)
+    with pytest.raises(SystemExit) as e:
+        gu.resolve_table(gdb, "Parcel_Genealogy_Other", ["x", "apn_old"])
+    assert "missing fields: apn_old" in str(e.value)
+
+def test_resolve_table_missing_workspace(tmp_path):
+    path = str(tmp_path / "nothing.sde")
+    with pytest.raises(SystemExit) as e:
+        gu.resolve_table(path, "Tahoe_APN_Genealogy", ["apn_old"])
+    assert f"Connection file not found: {path}" in str(e.value)
+
+def test_resolve_table_stops_on_two_matches(monkeypatch):
+    names = ["sde.SDE.Tahoe_APN_Genealogy", "sde.GIS.Tahoe_APN_Genealogy"]
+    monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(arcpy, "ListTables", lambda: names)
+    with pytest.raises(SystemExit) as e:
+        gu.resolve_table("fake.sde", "Tahoe_APN_Genealogy", ["apn_old"])
+    assert names[0] in str(e.value) and names[1] in str(e.value)
+
+def test_text_too_long_stops_before_backup(world, make_table):
+    fields = [(n, t, 5) if n == "source" else (n, t) for n, t in GEN_FIELDS]
+    make_table(world["TABULAR_SDE"], "Tahoe_APN_Genealogy", fields, [])
+    with pytest.raises(SystemExit) as e:
+        gu.run(write=True, paths=world)
+    message = str(e.value)
+    assert "source" in message and "5" in message and "PARCEL_UPDATE" in message
+    assert table_pairs(world) == []
+    assert not list(pathlib.Path(world["OUT_DIR"]).glob("genealogy_table_backup_*"))
+    assert not list(pathlib.Path(world["OUT_DIR"]).glob("*_written_*"))
+
+@pytest.mark.parametrize("after, problem", [
+    ([("X", "X2"), (" A", "A2 ")], None),
+    ([("X", "X2")], "1 rows"),                       # nothing was added
+    ([("X", "X2"), ("B", "B2")], "A to A2"),         # count is right, pair is missing
+])
+def test_append_is_checked(monkeypatch, caplog, after, problem):
+    monkeypatch.setattr(gu, "append_rows", lambda table, rows: len(rows))
+    monkeypatch.setattr(gu, "table_to_df", lambda table, fields: pd.DataFrame(after, columns=fields))
+    rows = pd.DataFrame([("A", "A2")], columns=["apn_old", "apn_new"])
+    if problem is None:
+        assert gu.append_and_check("table", rows, 1, "pairs_written.csv") == 1
+        return
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError) as e:
+        gu.append_and_check("table", rows, 1, "pairs_written.csv")
+    assert problem in str(e.value) and "pairs_written.csv" in caplog.text
+
+def test_failed_append_names_the_written_csv(monkeypatch, caplog):
+    def fail(table, rows):
+        raise OSError("connection lost")
+    monkeypatch.setattr(gu, "append_rows", fail)
+    with caplog.at_level(logging.ERROR), pytest.raises(OSError, match="connection lost"):
+        gu.append_and_check("table", pd.DataFrame(), 1, "pairs_written.csv")
+    assert "pairs_written.csv" in caplog.text
+
+@pytest.mark.parametrize("empty, named", [("history", "2025"), ("master", "Parcel_Master")])
+def test_empty_input_stops_run(monkeypatch, empty, named):
+    monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(gu, "resolve_table", lambda workspace, name, fields: name)
+    monkeypatch.setattr(gu, "read_apn_set", lambda fc, where=None: set() if fc == empty else {"A"})
+    with pytest.raises(SystemExit) as e:
+        gu.run(write=False, paths={"PARCEL_MASTER": "master", "HISTORY_ATTRIBUTED": "history"})
+    assert named in str(e.value)
+
+def test_default_paths_are_absolute():
+    assert os.path.isabs(gu.OUT_DIR) and os.path.dirname(gu.OUT_DIR) == os.path.dirname(os.path.abspath(gu.__file__))
