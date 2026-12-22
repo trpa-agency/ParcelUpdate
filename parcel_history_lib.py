@@ -244,3 +244,136 @@ def find_unpaired(retired: dict, new: dict, pairs_df: pd.DataFrame) -> pd.DataFr
         paired = set(pairs_df[column])
         rows += [(apn, side, found) for apn, found in apns.items() if apn not in paired]
     return pd.DataFrame(rows, columns=["apn", "side", "discovery_date"], dtype=object)
+
+
+# --- History carry over and review -------------------------------------------
+
+# (residential units, tourist accommodation units, commercial floor area)
+Units = tuple[int, int, float]
+
+NO_UNITS: Units = (0, 0, 0.0)
+
+COUNTY_CODES = {"WA", "CC", "DG", "EL", "PL"}
+
+PLACE_NAMES = {
+    "washoe": "WA",
+    "carson city": "CC",
+    "carson": "CC",
+    "douglas": "DG",
+    "el dorado": "EL",
+    "placer": "PL",
+    "city of south lake tahoe": "CSLT",
+    "south lake tahoe": "CSLT",
+}
+
+NEW_REVIEW_COLUMNS = [
+    "apn_new", "apn_old", "source", "event_type", "is_primary",
+    "overlap_pct", "verified", "res_prev", "tau_prev", "cfa_prev",
+]
+
+RETIRED_REVIEW_COLUMNS = [
+    "apn_old", "res_prev", "tau_prev", "cfa_prev", "apn_new",
+    "source", "event_type", "is_primary",
+]
+
+
+def to_code(value, kind: str) -> str | None:
+    """Return the county or jurisdiction code for a code or name, else None.
+    kind is "county" or "jurisdiction"."""
+    text = clean_apn(value)  # same null and blank handling as an APN
+    if text is None:
+        return None
+    name = text.lower().removesuffix(" county").strip()
+    upper = name.upper()
+    code = upper if upper in COUNTY_CODES | {"CSLT"} else PLACE_NAMES.get(name)
+    # the city is inside El Dorado County
+    if kind == "county" and code == "CSLT":
+        return "EL"
+    return code
+
+
+def carry_units(master_apns: list[str | None],
+                units_prev: dict[str, Units]) -> list[Units]:
+    """Previous units aligned with master_apns. A repeated APN gets its units on
+    the first occurrence only, so totals are not counted twice."""
+    seen = set()
+    carried = []
+    for apn in map(clean_apn, master_apns):
+        if apn is None or apn in seen:
+            carried.append(NO_UNITS)
+            continue
+        seen.add(apn)
+        carried.append(units_prev.get(apn, NO_UNITS))
+    return carried
+
+
+def _genealogy_records(genealogy_df: pd.DataFrame) -> list[dict]:
+    """Genealogy rows as dicts with cleaned apn_old and apn_new."""
+    records = genealogy_df.to_dict("records")
+    for record in records:
+        record["apn_old"] = clean_apn(record["apn_old"])
+        record["apn_new"] = clean_apn(record["apn_new"])
+    return records
+
+
+def _units_fields(units: Units | None) -> dict:
+    """Review columns for previous units; empty when there are none."""
+    res, tau, cfa = units if units is not None else (None, None, None)
+    return {"res_prev": res, "tau_prev": tau, "cfa_prev": cfa}
+
+
+def _review_frame(rows: list[dict], columns: list[str],
+                  sort_by: tuple[str, str]) -> pd.DataFrame:
+    """Sorted review rows with whole-number unit columns."""
+    rows = sorted(rows, key=lambda r: tuple(r[c] or "" for c in sort_by))
+    # object dtype keeps None as None and whole numbers as int
+    out = pd.DataFrame(rows, columns=columns, dtype=object)
+    return out.astype({"res_prev": "Int64", "tau_prev": "Int64"})
+
+
+def build_new_apn_review(
+    new_apns: set[str], retired_apns: set[str], genealogy_df: pd.DataFrame,
+    units_prev: dict[str, Units],
+) -> pd.DataFrame:
+    """Each new APN with its retired predecessors and their previous units."""
+    rows = []
+    for record in _genealogy_records(genealogy_df):
+        if record["apn_new"] in new_apns and record["apn_old"] in retired_apns:
+            rows.append({**record,
+                         **_units_fields(units_prev.get(record["apn_old"]))})
+    matched = {row["apn_new"] for row in rows}
+    rows += [{**dict.fromkeys(NEW_REVIEW_COLUMNS), "apn_new": apn, "source": "NONE"}
+             for apn in new_apns - matched]
+    return _review_frame(rows, NEW_REVIEW_COLUMNS, ("apn_new", "apn_old"))
+
+
+def build_retired_review(
+    retired_units: dict[str, Units], master_apns: set[str],
+    genealogy_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Each retired APN with its previous units and successors in Parcel_Master."""
+    rows = []
+    for record in _genealogy_records(genealogy_df):
+        if record["apn_old"] in retired_units and record["apn_new"] in master_apns:
+            rows.append({**record,
+                         **_units_fields(retired_units[record["apn_old"]])})
+    matched = {row["apn_old"] for row in rows}
+    rows += [{**dict.fromkeys(RETIRED_REVIEW_COLUMNS), "apn_old": apn,
+              "source": "NONE", **_units_fields(units)}
+             for apn, units in retired_units.items() if apn not in matched]
+    return _review_frame(rows, RETIRED_REVIEW_COLUMNS, ("apn_old", "apn_new"))
+
+
+def units_balance(total_prev: Units, total_staged: Units,
+                  total_retired: Units) -> Units:
+    """prev - staged - retired per element. All zeros means balanced."""
+    res, tau, cfa = (p - s - r for p, s, r in
+                     zip(total_prev, total_staged, total_retired))
+    # floor area is a float; rounding removes summation noise
+    return res, tau, round(cfa, 4)
+
+
+def build_qa_summary(metrics: dict[str, object]) -> pd.DataFrame:
+    """One row per metric, in insertion order."""
+    return pd.DataFrame(list(metrics.items()), columns=["metric", "value"],
+                        dtype=object)
