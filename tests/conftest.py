@@ -36,12 +36,14 @@ GENEALOGY_FIELD_TYPES: list[tuple[str, str]] = [
 ]
 
 
-def _add_fields(table: str, fields: list[tuple[str, str]]) -> None:
+def _add_fields(table: str, fields: list[tuple]) -> None:
+    """Add (name, type) or (name, type, length) fields."""
     import arcpy
 
     # One call: AddField costs over a second per field.
     if fields:
-        arcpy.management.AddFields(table, [[name, type_] for name, type_ in fields])
+        arcpy.management.AddFields(
+            table, [[name, type_, name, *length] for name, type_, *length in fields])
 
 
 def _make_fc(gdb: str, name: str, fields: list[tuple[str, str]], rows: list[tuple]) -> str:
@@ -72,8 +74,49 @@ def _make_table(gdb: str, name: str, fields: list[tuple[str, str]], rows: list[t
     return table
 
 
+@pytest.fixture(autouse=True)
+def no_production(monkeypatch, tmp_path):
+    """Point the scripts' production paths at nothing and refuse to read credentials.
+
+    A test that needs one of these passes its own path or patches the name again.
+    parcel_history_lib.load_credentials is left alone: it only reads the path it is given."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to read the real credentials")
+
+    # Both scripts get the same paths, because one checks that they match.
+    missing = tmp_path / "no_production"
+    fakes = {
+        "VECTOR_SDE": missing / "Vector.sde",
+        "PARCEL_MASTER": missing / "Vector.sde" / "Parcel_Master",
+        "HISTORY_ATTRIBUTED": missing / "Vector.sde" / "Parcel_History_Attributed",
+        "PARCEL_HISTORY": missing / "Vector.sde" / "Parcel_History",
+        "TABULAR_SDE": missing / "Tabular.sde",
+        "TAZ_SOURCE": missing / "TAZ",
+    }
+    for module_name in ("Genealogy_Update", "Parcel_History_Attributed_Update"):
+        module = sys.modules.get(module_name)
+        if module is None:
+            continue
+        for name, path in fakes.items():
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, str(path))
+        if hasattr(module, "load_credentials"):
+            monkeypatch.setattr(module, "load_credentials", refuse)
+
+
+@pytest.fixture(scope="session")
+def no_geoprocessing_history():
+    """Geoprocessing history files only slow the tests down."""
+    import arcpy
+
+    before = arcpy.GetLogHistory()
+    arcpy.SetLogHistory(False)
+    yield
+    arcpy.SetLogHistory(before)
+
+
 @pytest.fixture
-def gdb(tmp_path) -> str:
+def gdb(tmp_path, no_geoprocessing_history) -> str:
     import arcpy
 
     return arcpy.management.CreateFileGDB(str(tmp_path), "fixture.gdb")[0]
