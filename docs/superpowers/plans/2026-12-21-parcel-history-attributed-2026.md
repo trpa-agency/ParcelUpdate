@@ -765,7 +765,7 @@ Spot check five pairs in ArcGIS Pro. Check that the pair count is plausible for 
 - [ ] **Step 3: Genealogy write**
 
 Run: `PY Genealogy_Update.py --write`
-Expected: log line with rows appended equal to the dry run's pair count, and a `genealogy_table_backup_<date>.csv` in `outputs/`.
+Expected: log line with rows appended equal to the dry run's pair count, and two new files in `outputs/`: `genealogy_table_backup_<date>_<HHMMSS>.csv` (the table before the append) and `genealogy_new_pairs_<date>_written_<HHMMSS>.csv` (the rows appended). Write-run files carry a time stamp and are never overwritten; together they are the undo record for the unversioned table.
 
 - [ ] **Step 4: History dry run**
 

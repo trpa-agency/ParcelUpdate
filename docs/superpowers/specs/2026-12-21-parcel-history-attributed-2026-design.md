@@ -155,7 +155,9 @@ became which new APN, so pairs have to be worked out from geometry.
    row. APNs no longer in Parcel_Master are dropped.
 3. **Geometry:** retired parcels from the 2025 rows of Parcel_History_Attributed, falling back
    to `SDE.Parcel_History`, which keeps inactive parcels. New parcels from Parcel_Master.
-4. **Pairing:** intersect retired with new. Keep a pair when the overlap covers at least 50
+4. **Pairing:** dissolve each side by APN first, so duplicate or stacked polygons for one APN
+   cannot inflate an overlap share (amended during the build, Dec. 21, 2026). Then intersect
+   retired with new. Keep a pair when the overlap covers at least 50
    percent of the old parcel or at least 50 percent of the new parcel. The second test is what
    catches a split into three or more children. The 50 percent threshold matches
    `SPATIAL_GENEALOGY_OVERLAP_THRESHOLD` in the Reporting ETL.
@@ -183,7 +185,9 @@ A rerun adds nothing, because known pairs are skipped.
 
 **Outputs** (dated, in `outputs/`, gitignored)
 
-- `genealogy_new_pairs.csv`: the rows added, in the table's column layout.
+- `genealogy_new_pairs.csv`: the rows added, in the table's column layout. On a `--write` run
+  that appends rows, the record is written to `genealogy_new_pairs_<date>_written_<HHMMSS>.csv`
+  and is never overwritten. (Amended during the build, Dec. 21, 2026.)
 - `genealogy_unpaired.csv`: retired APNs with no successor and new APNs with no predecessor.
   New APNs with no predecessor are often new subdivisions of land that had no parcel, or
   parcels that entered the TRPA boundary filter. These need a manual look.
@@ -199,8 +203,9 @@ writes to `Parcel_APN_NewOld`. No version or edit session is involved.
 - The table's name in `sde_tabular` is not confirmed. It is a constant at the top of the
   script. At startup the script checks that the table exists and has the expected columns. If
   it does not, the script stops and lists the tables in `sde_tabular` with "geneal" in the name.
-- Before appending, `--write` exports the current table to a dated CSV in `outputs/` as a
-  backup.
+- Before appending, `--write` exports the current table to a dated, time-stamped CSV in
+  `outputs/` as a backup. A backup is never overwritten, so a second write on the same day
+  keeps the first run's backup. (Amended during the build, Dec. 21, 2026.)
 - The Reporting repo builds `apn_genealogy_tahoe.csv` from four source files, and no script in
   either repo loads it to SDE. If the table is ever reloaded from that CSV, rows appended here
   would be wiped. `genealogy_new_pairs.csv` is the record to merge back into the Reporting
