@@ -222,8 +222,12 @@ writes to `Parcel_APN_NewOld`. No version or edit session is involved.
   cannot be converted is reported in QA and blocks `--write`.
 - **The history script reads the genealogy table from `sde_tabular`,** the same table
   `Genealogy_Update.py` writes, not the REST service.
-- **An existing edit version is never deleted.** It may hold manual unit edits. If the dated
-  version already exists, `--write` stops.
+- **An existing edit version is never deleted.** It may hold manual unit edits. `--write`
+  stops if any version named `Parcel_History_Attributed_<anything>` exists, whatever its date
+  or owner, and names it. DEFAULT has no 2026 rows until the version is posted, so checking
+  only today's version name would let a second `--write` on a later day insert the year
+  twice. After posting, delete the version before running `--write` again. (Amended during
+  the build, Dec. 21, 2026.)
 
 ## Known data notes
 
