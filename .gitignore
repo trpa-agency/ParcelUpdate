@@ -13,3 +13,7 @@ passwords.txt
 AccelaReports.log
 Updated_Shapes_2026-10-23.wkt
 Updated_Geom_2026-10-23.csv
+outputs/
+logs/
+.pytest_cache/
+db_connections/HistoryAttributedConnectionFile.sde
