@@ -70,7 +70,16 @@ def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
     candidates = [t for t in tables if "geneal" in t.lower()]
     listing = f"Tables in {workspace} containing 'geneal': {', '.join(candidates) or 'none'}"
 
-    matches = [t for t in tables if t.split(".")[-1].lower() == name.lower()]
+    named = [t for t in tables if t.split(".")[-1].lower() == name.lower()]
+    # One owner.table can be listed twice, with and without a database prefix. Keep the
+    # shorter name for each owner; two different owners still stop the run below.
+    by_owner = {}
+    for t in sorted(named, key=len):
+        by_owner.setdefault(".".join(t.split(".")[-2:]).lower(), t)
+    matches = list(by_owner.values())
+    if len(matches) < len(named):
+        log.warning("Table %s is listed more than once (%s). Using %s",
+                    name, ", ".join(named), ", ".join(matches))
     if not matches:
         raise SystemExit(f"Table {name} not found. {listing}")
     if len(matches) > 1:

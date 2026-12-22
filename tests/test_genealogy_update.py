@@ -126,6 +126,16 @@ def test_resolve_table_stops_on_two_matches(monkeypatch):
         gu.resolve_table("fake.sde", "Tahoe_APN_Genealogy", ["apn_old"])
     assert names[0] in str(e.value) and names[1] in str(e.value)
 
+def test_resolve_table_same_table_listed_twice(monkeypatch):
+    # sde_tabular lists the log table with and without a database prefix.
+    names = ["SDE.GENEALOGY", "sde.SDE.Parcel_APN_NewOld", "SDE.Parcel_APN_NewOld"]
+    field = type("Field", (), {"name": "APN"})
+    monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(arcpy, "ListTables", lambda: names)
+    monkeypatch.setattr(arcpy, "ListFields", lambda path: [field])
+    path = gu.resolve_table("fake.sde", "Parcel_APN_NewOld", ["APN"])
+    assert path == os.path.join("fake.sde", "SDE.Parcel_APN_NewOld")
+
 def test_text_too_long_stops_before_backup(world, make_table):
     fields = [(n, t, 5) if n == "source" else (n, t) for n, t in GEN_FIELDS]
     make_table(world["TABULAR_SDE"], "Tahoe_APN_Genealogy", fields, [])
