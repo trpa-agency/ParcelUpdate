@@ -51,6 +51,7 @@ HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
 SERVER_NAME = "sql12"
 DATABASE_NAME = "sde"
 PARENT_VERSION = "SDE.DEFAULT"
+VERSION_PREFIX = "Parcel_History_Attributed_"
 CONNECTION_DIR = "db_connections"
 CONNECTION_NAME = "HistoryAttributedConnectionFile.sde"
 TABULAR_SDE = "db_connections/ConnectionFile_Tabular.sde"
@@ -224,12 +225,19 @@ def create_edit_version(run_date: datetime.date) -> tuple[str, str]:
 
     Returns the full version name and the history layer path in that version.
     """
-    short_name = f"Parcel_History_Attributed_{run_date:%Y-%m-%d}"
+    short_name = f"{VERSION_PREFIX}{run_date:%Y-%m-%d}"
     version_name_full = "SDE." + short_name
-    if any(v.name == version_name_full for v in arcpy.da.ListVersions(VECTOR_SDE)):
+    # Any owner and any date: until it is posted, DEFAULT shows no rows for the
+    # year, so a second version would insert a second copy of them.
+    found = sorted(
+        v.name for v in arcpy.da.ListVersions(VECTOR_SDE)
+        if v.name.split(".")[-1].lower().startswith(VERSION_PREFIX.lower()))
+    if found:
         raise SystemExit(
-            f"Version {version_name_full} already exists and may hold manual edits. "
-            "It was not changed. Post or remove it by hand before running again.")
+            f"Nothing was written. These versions already exist: {', '.join(found)}. "
+            "They may hold an unposted insert for the year or manual edits. "
+            "Reconcile and post each one and then delete it, or delete it by hand "
+            "if it is confirmed empty, then run again.")
 
     # Read the credentials first, so a bad passwords.txt leaves no empty version.
     creds = load_credentials(

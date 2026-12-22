@@ -1,4 +1,6 @@
+import datetime as dt
 import pathlib
+import types
 import arcpy, pandas as pd, pytest
 import parcel_history_lib as lib
 import Parcel_History_Attributed_Update as hu
@@ -129,12 +131,49 @@ def test_blocking_issue_stops_write(world, make_fc):
         hu.run(write=True, paths=world)
     assert "Alpine" in str(e.value) and count(world["HISTORY_ATTRIBUTED"], 2026) == 0
 
-def test_existing_version_is_never_deleted(monkeypatch):
-    import datetime as dt, types
-    name = "SDE.Parcel_History_Attributed_2026-12-31"
+def fake_versions(monkeypatch, names):
+    """Stand in for every call create_edit_version could make to a real geodatabase
+    or to passwords.txt. Creating or reading credentials fails the test by default.
+    Returns the list of DeleteVersion calls."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the version check must stop the run first")
+
     deleted = []
-    monkeypatch.setattr(arcpy.da, "ListVersions", lambda ws: [types.SimpleNamespace(name=name)])
+    monkeypatch.setattr(arcpy.da, "ListVersions",
+                        lambda ws: [types.SimpleNamespace(name=n) for n in names])
+    monkeypatch.setattr(arcpy.management, "CreateVersion", forbidden)
+    monkeypatch.setattr(arcpy.management, "CreateDatabaseConnection", forbidden)
     monkeypatch.setattr(arcpy.management, "DeleteVersion", lambda *a, **k: deleted.append(a))
+    monkeypatch.setattr(hu, "load_credentials", forbidden)
+    return deleted
+
+def test_existing_version_is_never_deleted(monkeypatch):
+    deleted = fake_versions(monkeypatch, ["SDE.Parcel_History_Attributed_2026-12-31"])
     with pytest.raises(SystemExit) as e:
         hu.create_edit_version(dt.date(2026, 12, 31))
     assert "manual edits" in str(e.value) and deleted == []
+
+def test_version_from_another_day_stops_run(monkeypatch):
+    names = ["TRPA.parcel_history_attributed_2026-12-05", "SDE.DEFAULT",
+             "SDE.Parcel_History_Attributed_2026-12-01"]
+    deleted = fake_versions(monkeypatch, names)
+    with pytest.raises(SystemExit) as e:
+        hu.create_edit_version(dt.date(2026, 12, 31))
+    message = str(e.value)
+    assert names[0] in message and names[2] in message and "SDE.DEFAULT" not in message
+    assert message.index(names[2]) < message.index(names[0])      # sorted
+    assert "manual edits" in message and deleted == []
+
+def test_unrelated_version_does_not_stop_run(monkeypatch, tmp_path):
+    deleted = fake_versions(monkeypatch, ["SDE.Parcel_History_2026-12-01", "SDE.DEFAULT"])
+    created, connections = [], []
+    monkeypatch.setattr(hu, "CONNECTION_DIR", str(tmp_path))
+    monkeypatch.setattr(hu, "load_credentials",
+                        lambda path: {"sde_username": "test_user", "sde_password": "test_value"})
+    monkeypatch.setattr(arcpy.management, "CreateVersion", lambda *a: created.append(a))
+    monkeypatch.setattr(arcpy.management, "CreateDatabaseConnection",
+                        lambda **k: connections.append(k))
+    name, _ = hu.create_edit_version(dt.date(2026, 12, 31))
+    assert name == "SDE.Parcel_History_Attributed_2026-12-31"
+    assert [c[2] for c in created] == ["Parcel_History_Attributed_2026-12-31"]
+    assert [c["version"] for c in connections] == [name] and deleted == []
