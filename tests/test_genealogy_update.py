@@ -1,4 +1,5 @@
 import datetime as dt
+import pathlib, time
 import arcpy, pandas as pd, pytest
 import parcel_history_lib as lib
 import Genealogy_Update as gu
@@ -31,6 +32,40 @@ def test_compute_overlaps_shares(gdb, make_fc):
     df = gu.compute_overlaps(old, new).set_index("apn_new")
     assert df.loc["S1", "share_old"] == pytest.approx(0.6) and df.loc["S1", "share_new"] == pytest.approx(1.0)
     assert df.loc["S2", "share_old"] == pytest.approx(0.4)
+
+def test_stacked_duplicates_do_not_make_a_pair(gdb, make_fc):
+    old = make_fc(gdb, "o", [("APN", "TEXT")], [(0, 0, 10, 10, "S"), (0, 0, 10, 10, "S")])
+    new = make_fc(gdb, "n", [("APN", "TEXT")], [(7, 0, 17, 10, "S1")])
+    df = gu.compute_overlaps(old, new)
+    assert df.share_old.tolist() == pytest.approx([0.3]) and df.share_new.tolist() == pytest.approx([0.3])
+    assert lib.filter_pairs(df, gu.OVERLAP_THRESHOLD).empty
+
+def test_second_write_keeps_first_files(world):
+    out = pathlib.Path(world["OUT_DIR"])
+    gu.run(write=True, paths=world)
+    first_backup = next(out.glob("genealogy_table_backup_*.csv"))
+    first_contents = first_backup.read_bytes()
+
+    # A second change turns up later the same day: M becomes M2.
+    with arcpy.da.SearchCursor(world["PARCEL_HISTORY"], ["SHAPE@"]) as cursor:
+        shape = arcpy.Polygon(arcpy.Array([arcpy.Point(x, y) for x, y in
+                              [(100, 0), (100, 10), (110, 10), (110, 0)]]),
+                              next(cursor)[0].spatialReference)
+    for fc, apn in ((world["PARCEL_HISTORY"], "M"), (world["PARCEL_MASTER"], "M2")):
+        with arcpy.da.InsertCursor(fc, ["SHAPE@", "APN"]) as cursor:
+            cursor.insertRow([shape, apn])
+    log_table = world["TABULAR_SDE"] + "/Parcel_APN_NewOld"
+    with arcpy.da.InsertCursor(log_table, ["APN", "Status", "DiscoveryDate"]) as cursor:
+        cursor.insertRow(["M", "Old APN", dt.datetime(2026, 10, 1)])
+
+    time.sleep(1.1)  # file names are stamped to the second
+    assert gu.run(write=True, paths=world)["pairs_added"] == 1
+    assert gu.run(write=True, paths=world)["pairs_added"] == 0
+
+    assert len(list(out.glob("genealogy_table_backup_*.csv"))) == 2
+    written = sorted(out.glob("genealogy_new_pairs_*_written_*.csv"))
+    assert [len(pd.read_csv(f)) for f in written] == [4, 1]
+    assert first_backup.read_bytes() == first_contents
 
 def test_dry_run_writes_csv_but_not_table(world):
     result = gu.run(write=False, paths=world)

@@ -8,6 +8,9 @@ Run this before Parcel_History_Attributed_Update.py.
 
     PY Genealogy_Update.py            dry run: writes the review CSVs only
     PY Genealogy_Update.py --write    backs up the genealogy table, then appends
+
+A write run that appends keeps its backup and its genealogy_new_pairs_*_written_*
+file under time-stamped names, which later runs never overwrite.
 """
 import argparse
 import datetime
@@ -115,16 +118,23 @@ def _area_by_apn(fc: str) -> pd.Series:
 
 def compute_overlaps(retired_fc: str, new_fc: str) -> pd.DataFrame:
     """One row per overlapping (apn_old, apn_new) with the share of each covered."""
-    intersect_fc = os.path.join(os.path.dirname(retired_fc), "gen_intersect")
-    arcpy.analysis.PairwiseIntersect([retired_fc, new_fc], intersect_fc)
+    workspace = os.path.dirname(retired_fc)
+    # One feature per APN on each side, so stacked duplicate polygons are not
+    # counted more than once in the areas or the intersection.
+    old_fc = os.path.join(workspace, "gen_retired_dissolved")
+    arcpy.analysis.PairwiseDissolve(retired_fc, old_fc, "APN")
+    dissolved_new_fc = os.path.join(workspace, "gen_new_dissolved")
+    arcpy.analysis.PairwiseDissolve(new_fc, dissolved_new_fc, "APN")
+    intersect_fc = os.path.join(workspace, "gen_intersect")
+    arcpy.analysis.PairwiseIntersect([old_fc, dissolved_new_fc], intersect_fc)
 
     # Both inputs have an APN field, so the second one comes out as APN_1.
     parts = table_to_df(intersect_fc, ["APN", "APN_1", "SHAPE@AREA"])
     parts.columns = ["apn_old", "apn_new", "area"]
     pairs = parts.groupby(["apn_old", "apn_new"], as_index=False)["area"].sum()
 
-    pairs["share_old"] = pairs["area"] / pairs["apn_old"].map(_area_by_apn(retired_fc))
-    pairs["share_new"] = pairs["area"] / pairs["apn_new"].map(_area_by_apn(new_fc))
+    pairs["share_old"] = pairs["area"] / pairs["apn_old"].map(_area_by_apn(old_fc))
+    pairs["share_new"] = pairs["area"] / pairs["apn_new"].map(_area_by_apn(dissolved_new_fc))
     return pairs[["apn_old", "apn_new", "share_old", "share_new"]]
 
 
@@ -134,7 +144,7 @@ def backup_table(table: str, out_csv: str) -> int:
     with arcpy.da.SearchCursor(table, fields) as cursor:
         # object dtype keeps integers with nulls from turning into floats
         df = pd.DataFrame(list(cursor), columns=fields, dtype=object)
-    df.to_csv(out_csv, index=False)
+    df.to_csv(out_csv, index=False, mode="x")  # never overwrite a backup
     return len(df)
 
 
@@ -143,6 +153,11 @@ def append_rows(table: str, rows_df: pd.DataFrame) -> int:
         for row in rows_df[GENEALOGY_COLUMNS].itertuples(index=False, name=None):
             cursor.insertRow([None if pd.isna(value) else value for value in row])
     return len(rows_df)
+
+
+def _with_suffix(csv_path: str, suffix: str) -> str:
+    stem, extension = os.path.splitext(csv_path)
+    return f"{stem}_{suffix}{extension}"
 
 
 def run(write: bool, paths: dict | None = None) -> dict:
@@ -204,13 +219,24 @@ def run(write: bool, paths: dict | None = None) -> dict:
     rows = drop_known_pairs(rows, known)
     unpaired = find_unpaired(retired, new, pairs)
 
-    rows.to_csv(out_path("genealogy_new_pairs"), index=False)
-    unpaired.to_csv(out_path("genealogy_unpaired"), index=False)
+    unpaired_csv = out_path("genealogy_unpaired")
+    unpaired.to_csv(unpaired_csv, index=False)
+    log.info("Wrote %s", unpaired_csv)
 
+    pairs_csv = out_path("genealogy_new_pairs")
     wrote = write and not rows.empty
-    if wrote:
-        backup_csv = out_path("genealogy_table_backup")
+    if not wrote:
+        rows.to_csv(pairs_csv, index=False)
+        log.info("Wrote %s", pairs_csv)
+    else:
+        # These two files are the undo record, so they are time stamped and never
+        # overwritten. Both are on disk before the first row is inserted.
+        stamp = datetime.datetime.now().strftime("%H%M%S")
+        backup_csv = _with_suffix(out_path("genealogy_table_backup"), stamp)
         log.info("Backed up %d rows to %s", backup_table(genealogy_table, backup_csv), backup_csv)
+        written_csv = _with_suffix(pairs_csv, f"written_{stamp}")
+        rows.to_csv(written_csv, index=False, mode="x")
+        log.info("Wrote %s", written_csv)
         log.info("Appended %d rows to %s", append_rows(genealogy_table, rows), genealogy_table)
 
     return {"retired": len(retired), "new": len(new), "pairs_found": len(pairs),
