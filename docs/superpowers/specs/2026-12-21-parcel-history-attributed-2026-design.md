@@ -72,7 +72,7 @@ file. Success or failure email with a recap, as in `Parcel_History.py`.
 
 **Modes**
 
-- Default is a dry run: build the 2026 rows in `C:\temp\gis\Workspace.gdb`, write the QA and
+- Default is a dry run: build the 2026 rows in `C:\temp\gis\ParcelHistoryAttributed.gdb`, write the QA and
   review CSVs, and touch nothing in SDE.
 - `--write` creates version `SDE.Parcel_History_Attributed_<date>` from SDE.DEFAULT, creates a
   connection file pointed at it, opens an `arcpy.da.Editor` session, and inserts the staged

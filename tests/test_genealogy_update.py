@@ -126,6 +126,21 @@ def test_resolve_table_stops_on_two_matches(monkeypatch):
         gu.resolve_table("fake.sde", "Tahoe_APN_Genealogy", ["apn_old"])
     assert names[0] in str(e.value) and names[1] in str(e.value)
 
+def test_ensure_scratch_gdb_creates_and_checks(tmp_path):
+    path = str(tmp_path / "made" / "Scratch.gdb")
+    gu.ensure_scratch_gdb(path)
+    gu.ensure_scratch_gdb(path)  # an existing one is reused
+    assert arcpy.Describe(path).workspaceType == "LocalDatabase"
+    with arcpy.EnvManager(workspace=path):
+        assert not arcpy.ListTables()
+
+def test_ensure_scratch_gdb_stops_when_not_writable(tmp_path):
+    path = tmp_path / "Broken.gdb"
+    path.mkdir()  # a folder with the name, but not a geodatabase
+    with pytest.raises(SystemExit) as e:
+        gu.ensure_scratch_gdb(str(path))
+    assert "cannot be written" in str(e.value) and str(path) in str(e.value)
+
 def test_resolve_table_same_table_listed_twice(monkeypatch):
     # sde_tabular lists the log table with and without a database prefix.
     names = ["SDE.GENEALOGY", "sde.SDE.Parcel_APN_NewOld", "SDE.Parcel_APN_NewOld"]

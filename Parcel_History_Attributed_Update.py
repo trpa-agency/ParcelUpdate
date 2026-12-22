@@ -27,7 +27,7 @@ from collections import Counter
 import arcpy
 
 import Genealogy_Update
-from Genealogy_Update import resolve_table, table_to_df
+from Genealogy_Update import ensure_scratch_gdb, resolve_table, table_to_df
 from parcel_history_lib import (
     Units,
     build_new_apn_review,
@@ -52,7 +52,7 @@ COPY_ASSESSOR_FIELDS = True
 MAX_ROW_CHANGE = 5000  # rows staged compared with the previous year
 MAX_NULL_TAZ = 1000
 SPATIAL_REFERENCE = 26910
-SCRATCH_GDB = r"C:\temp\gis\Workspace.gdb"
+SCRATCH_GDB = r"C:\temp\gis\ParcelHistoryAttributed.gdb"  # same as Genealogy_Update.py
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
 HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
@@ -461,9 +461,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
     def out_path(stem):
         return dated_output_path(stem, out_dir=config["OUT_DIR"], today=run_date)
 
-    if not arcpy.Exists(scratch):
-        os.makedirs(os.path.dirname(scratch), exist_ok=True)
-        arcpy.management.CreateFileGDB(os.path.dirname(scratch), os.path.basename(scratch))
+    ensure_scratch_gdb(scratch)
     problems = check_source_fields(master, history)
     if problems:
         for message in problems:

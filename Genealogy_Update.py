@@ -44,7 +44,9 @@ PREVIOUS_YEAR = YEAR - 1
 START_DATE = datetime.date(YEAR, 1, 1)
 OVERLAP_THRESHOLD = 0.5
 SPATIAL_REFERENCE = 26910
-SCRATCH_GDB = r"C:\temp\gis\Workspace.gdb"
+# Not C:\temp\gis\Workspace.gdb: Parcel_History.py uses that one, and these scripts overwrite
+# their scratch outputs.
+SCRATCH_GDB = r"C:\temp\gis\ParcelHistoryAttributed.gdb"
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
 HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
@@ -59,6 +61,21 @@ RECEIVER_EMAIL = "mbindl@trpa.gov"
 arcpy.env.overwriteOutput = True
 
 log = logging.getLogger("Genealogy_Update")
+
+
+def ensure_scratch_gdb(path: str) -> None:
+    """Create the scratch file geodatabase if it is missing, and stop if it cannot be written."""
+    try:
+        if not arcpy.Exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            arcpy.management.CreateFileGDB(os.path.dirname(path), os.path.basename(path))
+        probe = arcpy.management.CreateTable(path, "scratch_write_check")[0]
+        arcpy.management.Delete(probe)
+    except (arcpy.ExecuteError, OSError) as e:
+        raise SystemExit(
+            f"Scratch geodatabase {path} cannot be written. Close any ArcGIS Pro session or "
+            f"script using it, or delete the folder so it is created again, then rerun. "
+            f"Cause: {str(e).strip()}") from e
 
 
 def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
@@ -241,9 +258,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
     def out_path(stem):
         return dated_output_path(stem, out_dir=config["OUT_DIR"], today=run_date)
 
-    if not arcpy.Exists(scratch):
-        os.makedirs(os.path.dirname(scratch), exist_ok=True)
-        arcpy.management.CreateFileGDB(os.path.dirname(scratch), os.path.basename(scratch))
+    ensure_scratch_gdb(scratch)
     log_table = resolve_table(tabular, LOG_TABLE_NAME, ["APN", "Status", "DiscoveryDate"])
     genealogy_table = resolve_table(tabular, GENEALOGY_TABLE_NAME, GENEALOGY_COLUMNS)
 

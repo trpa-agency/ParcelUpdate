@@ -23,7 +23,7 @@
 - Filter by APN sets in Python. Do not build SQL `IN (...)` lists.
 - Spatial reference for all scratch data: EPSG 26910.
 - Use `logging`, not `print`. No emojis. No README changes.
-- Scratch geodatabase: `C:\temp\gis\Workspace.gdb`, created if missing. Outputs go to `outputs/`, logs to `logs/`.
+- Scratch geodatabase: `C:\temp\gis\ParcelHistoryAttributed.gdb`, created if missing and checked for write access at startup (changed Dec. 22, 2026 from `C:\temp\gis\Workspace.gdb`, which `Parcel_History.py` uses). Outputs go to `outputs/`, logs to `logs/`.
 - `YEAR = 2026` and `PREVIOUS_YEAR = YEAR - 1` are constants at the top of each script.
 
 ## Review Focus
