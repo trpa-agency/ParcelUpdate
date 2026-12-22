@@ -39,8 +39,9 @@ GENEALOGY_FIELD_TYPES: list[tuple[str, str]] = [
 def _add_fields(table: str, fields: list[tuple[str, str]]) -> None:
     import arcpy
 
-    for field_name, field_type in fields:
-        arcpy.management.AddField(table, field_name, field_type)
+    # One call: AddField costs over a second per field.
+    if fields:
+        arcpy.management.AddFields(table, [[name, type_] for name, type_ in fields])
 
 
 def _make_fc(gdb: str, name: str, fields: list[tuple[str, str]], rows: list[tuple]) -> str:
