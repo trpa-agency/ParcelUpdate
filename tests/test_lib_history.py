@@ -36,16 +36,28 @@ def test_carry_units_null_apn_gets_zero():
 def test_new_apn_review():
     out = lib.build_new_apn_review({"S1", "S2", "FRESH"}, {"S", "OLD"}, GEN, UNITS)
     assert list(out.columns) == ["apn_new", "apn_old", "source", "event_type", "is_primary",
-                                 "overlap_pct", "verified", "res_prev", "tau_prev", "cfa_prev"]
+                                 "overlap_pct", "verified", "res_prev", "tau_prev", "cfa_prev",
+                                 "old_apn_status"]
     assert str(out.res_prev.dtype) == "Int64" and str(out.tau_prev.dtype) == "Int64"
     rows = blank(out)
     assert rows[0][:3] == ["FRESH", "", "NONE"]
-    assert rows[1] == ["S1", "S", "PARCEL_UPDATE", "split", 1, "0.6000", 0, 4, 0, 1200.0]
-    assert rows[2][:2] == ["S2", "S"]
-    assert len(rows) == 3          # the K to S1 row is ignored because K is not retired
+    assert rows[0][-1] == ""
+    # K is not retired but existed last year, so it is listed as an active predecessor
+    assert rows[1] == ["S1", "K", "MANUAL", "rename", 1, "", 1, 1, 0, 0.0, "active"]
+    assert rows[2] == ["S1", "S", "PARCEL_UPDATE", "split", 1, "0.6000", 0, 4, 0, 1200.0, "retired"]
+    assert rows[3][:2] == ["S2", "S"]
+    assert len(rows) == 4
+
+def test_new_apn_review_skips_self_pair():
+    gen = GEN.assign(apn_old="K", apn_new="K").head(1)
+    out = lib.build_new_apn_review({"K"}, set(), gen, UNITS)
+    assert [r[:3] for r in blank(out)] == [["K", "", "NONE"]]
 
 def test_retired_review():
     out = lib.build_retired_review({"S": UNITS["S"], "OLD": UNITS["OLD"]}, {"S1", "S2", "K"}, GEN)
+    assert list(out.columns) == ["apn_old", "res_prev", "tau_prev", "cfa_prev", "apn_new",
+                                 "source", "event_type", "is_primary"]
+    assert str(out.res_prev.dtype) == "Int64" and str(out.tau_prev.dtype) == "Int64"
     rows = blank(out)
     assert rows[0] == ["OLD", 2, 5, 0.0, "", "NONE", "", ""]     # successor GONE is not in master
     assert [r[4] for r in rows[1:]] == ["S1", "S2"]
@@ -53,6 +65,7 @@ def test_retired_review():
 def test_units_balance():
     assert lib.units_balance((10, 5, 100.0), (6, 5, 60.0), (4, 0, 40.0)) == (0, 0, 0.0)
     assert lib.units_balance((10, 5, 100.0), (6, 5, 60.0), (3, 0, 40.0)) == (1, 0, 0.0)
+    assert lib.units_balance((0, 0, 0.1 + 0.2), (0, 0, 0.3), (0, 0, 0.0)) == (0, 0, 0.0)
 
 def test_build_qa_summary_keeps_order():
     out = lib.build_qa_summary({"rows_master": 3, "rows_staged": 3})

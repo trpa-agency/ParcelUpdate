@@ -269,6 +269,7 @@ PLACE_NAMES = {
 NEW_REVIEW_COLUMNS = [
     "apn_new", "apn_old", "source", "event_type", "is_primary",
     "overlap_pct", "verified", "res_prev", "tau_prev", "cfa_prev",
+    "old_apn_status",
 ]
 
 RETIRED_REVIEW_COLUMNS = [
@@ -335,12 +336,17 @@ def build_new_apn_review(
     new_apns: set[str], retired_apns: set[str], genealogy_df: pd.DataFrame,
     units_prev: dict[str, Units],
 ) -> pd.DataFrame:
-    """Each new APN with its retired predecessors and their previous units."""
+    """Each new APN with its predecessors and their previous units. A
+    predecessor is retired, or active when it kept its APN (parent of a split)."""
     rows = []
     for record in _genealogy_records(genealogy_df):
-        if record["apn_new"] in new_apns and record["apn_old"] in retired_apns:
-            rows.append({**record,
-                         **_units_fields(units_prev.get(record["apn_old"]))})
+        old, new = record["apn_old"], record["apn_new"]
+        if new not in new_apns or old == new:
+            continue
+        if old in retired_apns or old in units_prev:
+            rows.append({**record, **_units_fields(units_prev.get(old)),
+                         "old_apn_status":
+                             "retired" if old in retired_apns else "active"})
     matched = {row["apn_new"] for row in rows}
     rows += [{**dict.fromkeys(NEW_REVIEW_COLUMNS), "apn_new": apn, "source": "NONE"}
              for apn in new_apns - matched]
