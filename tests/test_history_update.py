@@ -1,4 +1,6 @@
 import datetime as dt
+import logging
+import os
 import pathlib
 import types
 import arcpy, pandas as pd, pytest
@@ -111,6 +113,7 @@ def test_write_inserts_staged_rows_into_target(world):
     world["WRITE_TARGET"] = world["HISTORY_ATTRIBUTED"]
     result = hu.run(write=True, paths=world)
     assert result["written"] is True and count(world["HISTORY_ATTRIBUTED"], 2026) == 4
+    assert result["rows_inserted"] == 4
     assert count(world["HISTORY_ATTRIBUTED"], 2025) == 3 and count(world["HISTORY_ATTRIBUTED"], 2024) == 1
     row = next(arcpy.da.SearchCursor(world["HISTORY_ATTRIBUTED"],
                ["Residential_Units", "TAZ", "SHAPE@AREA"], "YEAR = 2026 AND APN = 'K'"))
@@ -130,6 +133,117 @@ def test_blocking_issue_stops_write(world, make_fc):
     with pytest.raises(SystemExit) as e:
         hu.run(write=True, paths=world)
     assert "Alpine" in str(e.value) and count(world["HISTORY_ATTRIBUTED"], 2026) == 0
+
+def test_dry_run_reports_fractional_duplicate_and_existing_rows(world, make_fc):
+    fields = [(f, "DOUBLE") if f == "Residential_Units" else (f, t) for f, t in HIST_FIELDS]
+    world["HISTORY_ATTRIBUTED"] = make_fc(
+        world["SCRATCH_GDB"], "History_bad", fields,
+        [hist_row(0, "K", 2025, 1.5, 0, 0.0), hist_row(0, "K", 2025, 1, 0, 0.0), hist_row(0, "K", 2026, 1, 0, 0.0)])
+    result = hu.run(write=False, paths=world)
+    text = " ".join(result["blocking"])
+    assert "1 rows for 2025 have" in text and "more than once in 2025: K" in text
+    assert "already has 1 rows for 2026" in text and result["written"] is False
+    metrics = out_csv(world, "qa_summary").set_index("metric").value
+    assert metrics["rows_existing_year"] == "1"
+
+def test_no_previous_year_rows_blocks(world):
+    with arcpy.da.UpdateCursor(world["HISTORY_ATTRIBUTED"], ["YEAR"], "YEAR = 2025") as cursor:
+        for _ in cursor:
+            cursor.deleteRow()
+    result = hu.run(write=False, paths=world)
+    assert any("no rows for 2025" in b for b in result["blocking"])
+
+def test_duplicate_and_blank_apns_in_master(world, make_fc, caplog):
+    def sized(apn, width):
+        return (20, 0, 20 + width, 10, *master_row(20, apn)[4:])
+    world["PARCEL_MASTER"] = make_fc(world["SCRATCH_GDB"], "Parcel_Master_dup", MASTER_FIELDS,
+                                     [sized("S", 5), sized("S", 20), sized("  ", 10)])
+    with caplog.at_level(logging.WARNING):
+        result = hu.run(write=False, paths=world)
+    fc = world["SCRATCH_GDB"] + "/Parcel_History_Attributed_2026_staged"
+    rows = sorted(arcpy.da.SearchCursor(fc, ["SHAPE@AREA", "Residential_Units", "TouristAccommodation_Units"],
+                                        "APN = 'S'"))
+    assert rows == [(50.0, 0, 0), (200.0, 4, 2)]          # the larger polygon holds the units
+    qa = out_csv(world, "qa_summary").set_index("metric").value
+    assert (qa["duplicate_apn_master"], qa["null_apn"]) == ("1", "1")
+    assert result["balance"] == (0, 0, 0.0)
+    assert "more than once in Parcel_Master: S" in caplog.text
+
+GOOD_METRICS = {"rows_previous_year": 61000, "rows_staged": 61500, "rows_master": 61500,
+                "rows_existing_year": 0, "null_taz": 1000}
+
+def blocking(balance=(0, 0, 0.0), fractional=0, unmapped=None, dup_prev=(), **metrics):
+    return hu.find_blocking({**GOOD_METRICS, **metrics}, balance, fractional,
+                            unmapped or {"county": [], "jurisdiction": []}, list(dup_prev))
+
+@pytest.mark.parametrize("problem, words", [
+    ({"rows_previous_year": 0}, ["no rows for 2025"]),
+    ({"rows_staged": 0, "rows_master": 0}, ["No rows were staged"]),
+    ({"rows_master": 61501}, ["61500", "61501"]),
+    ({"rows_previous_year": 56499}, ["61500", "56499", "5000"]),
+    ({"null_taz": 1001}, ["1001", "1000"]),
+    ({"rows_existing_year": 7}, ["7 rows for 2026"]),
+    ({"fractional": 3}, ["3 rows for 2025", "whole number"]),
+    ({"balance": (1, 0, 0.0)}, ["residential 1"]),
+    ({"unmapped": {"county": ["Alpine"], "jurisdiction": []}}, ["county", "Alpine"]),
+    ({"dup_prev": [f"A{i:02d}" for i in range(12)]}, ["12 APNs", "A09", "and 2 more"]),
+])
+def test_find_blocking(problem, words):
+    assert blocking() == [] and blocking(rows_previous_year=56500) == []
+    text = " ".join(blocking(**problem))
+    assert all(word in text for word in words) and "A10" not in text
+
+def test_count_fractional():
+    rows = [(1, 0, 10.5), (None, None, None), (2.0, 0.0, 0), (1.5, 0, 0), (0.5, 0.5, 0)]
+    assert hu.count_fractional(rows) == 2                  # floor area may be fractional
+
+@pytest.mark.parametrize("name, value", [
+    ("YEAR", 2030), ("VECTOR_SDE", "other"), ("TABULAR_SDE", "other"),
+    ("GENEALOGY_TABLE_NAME", "other"), ("SCRATCH_GDB", "other"), ("SPATIAL_REFERENCE", 4326)])
+def test_shared_constants_must_match(monkeypatch, name, value):
+    hu.check_shared_constants()
+    monkeypatch.setattr(hu, name, value)
+    with pytest.raises(SystemExit) as e:
+        hu.run(write=False)
+    assert name in str(e.value) and str(value) in str(e.value)
+
+def test_genealogy_table_is_resolved_before_the_slow_steps(monkeypatch):
+    def not_found(*args):
+        raise SystemExit("Table not found")
+    monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(hu, "check_source_fields", lambda master, history: [])
+    monkeypatch.setattr(hu, "resolve_table", not_found)
+    monkeypatch.setattr(hu, "read_units", lambda *a: pytest.fail("a slow step ran first"))
+    with pytest.raises(SystemExit, match="Table not found"):
+        hu.run(write=False)
+
+def test_input_warnings(monkeypatch, caplog):
+    codes = {"master": 26910, "history": 3857}
+    monkeypatch.setattr(arcpy, "Describe", lambda fc: types.SimpleNamespace(
+        spatialReference=types.SimpleNamespace(factoryCode=codes[fc])))
+    with caplog.at_level(logging.WARNING):
+        hu.warn_spatial_reference("master", "history")
+        hu.warn_genealogy_source(pd.DataFrame({"source": ["ACCELA", None]}))
+    assert "Parcel_History_Attributed" in caplog.text and "3857" in caplog.text
+    assert "Parcel_Master" not in caplog.text and "PARCEL_UPDATE" in caplog.text
+    caplog.clear()
+    hu.warn_genealogy_source(pd.DataFrame({"source": ["ACCELA", "PARCEL_UPDATE"]}))
+    assert caplog.text == ""
+
+@pytest.mark.parametrize("problems", [[], ["Problem one.", "Problem two."]])
+def test_email_shows_blocking_problems_first(monkeypatch, problems):
+    sent = []
+    monkeypatch.setattr("sys.argv", ["Parcel_History_Attributed_Update.py"])
+    monkeypatch.setattr(hu, "get_logger", lambda name: None)
+    monkeypatch.setattr(hu, "run", lambda write: {"rows_staged": 4, "blocking": problems})
+    monkeypatch.setattr(hu, "send_email", lambda subject, body, receiver: sent.append((subject, body)))
+    hu.main()
+    (subject, body), = sent
+    if problems:
+        assert "2 blocking" in subject and "succeeded" not in subject
+        assert body.index("Problem one.") < body.index("Problem two.") < body.index("rows_staged")
+    else:
+        assert "succeeded" in subject and "blocking" not in subject
 
 def fake_versions(monkeypatch, names):
     """Stand in for every call create_edit_version could make to a real geodatabase
@@ -164,16 +278,158 @@ def test_version_from_another_day_stops_run(monkeypatch):
     assert message.index(names[2]) < message.index(names[0])      # sorted
     assert "manual edits" in message and deleted == []
 
-def test_unrelated_version_does_not_stop_run(monkeypatch, tmp_path):
-    deleted = fake_versions(monkeypatch, ["SDE.Parcel_History_2026-12-01", "SDE.DEFAULT"])
+def fake_create(monkeypatch, tmp_path, names, owner="SDE", versioned=True, connected_to=None):
+    """Let create_edit_version run to the end against fakes. A created version is
+    added to names under owner. The connection file reports connected_to, or the
+    version it was made for. Returns the CreateVersion and connection calls."""
     created, connections = [], []
+
+    def create_version(*args):
+        created.append(args)
+        names.append(f"{owner}.{args[2]}")
+
+    def describe(path):
+        if path == hu.HISTORY_ATTRIBUTED:
+            return types.SimpleNamespace(isVersioned=versioned)
+        assert path == str(tmp_path / hu.CONNECTION_NAME)
+        version = connections[-1]["version"] if connected_to is None else connected_to
+        return types.SimpleNamespace(connectionProperties=types.SimpleNamespace(version=version))
+
     monkeypatch.setattr(hu, "CONNECTION_DIR", str(tmp_path))
     monkeypatch.setattr(hu, "load_credentials",
                         lambda path: {"sde_username": "test_user", "sde_password": "test_value"})
-    monkeypatch.setattr(arcpy.management, "CreateVersion", lambda *a: created.append(a))
+    monkeypatch.setattr(arcpy.management, "CreateVersion", create_version)
     monkeypatch.setattr(arcpy.management, "CreateDatabaseConnection",
                         lambda **k: connections.append(k))
+    monkeypatch.setattr(arcpy, "Describe", describe)
+    return created, connections
+
+def test_unrelated_version_does_not_stop_run(monkeypatch, tmp_path):
+    names = ["SDE.Parcel_History_2026-12-01", "SDE.DEFAULT"]
+    deleted = fake_versions(monkeypatch, names)
+    created, connections = fake_create(monkeypatch, tmp_path, names)
     name, _ = hu.create_edit_version(dt.date(2026, 12, 31))
     assert name == "SDE.Parcel_History_Attributed_2026-12-31"
     assert [c[2] for c in created] == ["Parcel_History_Attributed_2026-12-31"]
     assert [c["version"] for c in connections] == [name] and deleted == []
+
+RUN_DATE = dt.date(2026, 12, 31)
+SHORT_NAME = "Parcel_History_Attributed_2026-12-31"
+
+def test_version_name_comes_from_the_geodatabase(monkeypatch, tmp_path):
+    names = ["SDE.DEFAULT"]
+    fake_versions(monkeypatch, names)
+    _, connections = fake_create(monkeypatch, tmp_path, names, owner="GIS")
+    (tmp_path / hu.CONNECTION_NAME).write_text("stale")
+    name, connection_file = hu.create_edit_version(RUN_DATE)
+    assert name == "GIS." + SHORT_NAME == connections[0]["version"]
+    assert connection_file == str(tmp_path / hu.CONNECTION_NAME) and not os.path.exists(connection_file)
+
+def test_unversioned_layer_stops_before_create_version(monkeypatch, tmp_path):
+    names = ["SDE.DEFAULT"]
+    fake_versions(monkeypatch, names)
+    created, connections = fake_create(monkeypatch, tmp_path, names, versioned=False)
+    with pytest.raises(SystemExit) as e:
+        hu.create_edit_version(RUN_DATE)
+    assert "not versioned" in str(e.value) and created == [] and connections == []
+
+@pytest.mark.parametrize("connected_to, words", [
+    ("sde.DEFAULT", "sde.DEFAULT"), ("", "could not be confirmed")])
+def test_connection_to_another_version_stops_run(monkeypatch, tmp_path, connected_to, words):
+    names = ["SDE.DEFAULT"]
+    deleted = fake_versions(monkeypatch, names)
+    fake_create(monkeypatch, tmp_path, names, connected_to=connected_to)
+    with pytest.raises(RuntimeError) as e:
+        hu.create_edit_version(RUN_DATE)
+    assert "SDE." + SHORT_NAME in str(e.value) and "no saved rows" in str(e.value)
+    assert words in str(e.value.__cause__) and deleted == []
+
+def test_failure_after_create_version_names_the_version(monkeypatch, tmp_path):
+    names = ["SDE.DEFAULT"]
+    deleted = fake_versions(monkeypatch, names)
+    fake_create(monkeypatch, tmp_path, names)
+    failure = OSError("login failed for test_user test_value")
+    def fail(**kwargs):
+        raise failure
+    monkeypatch.setattr(arcpy.management, "CreateDatabaseConnection", fail)
+    with pytest.raises(RuntimeError) as e:
+        hu.create_edit_version(RUN_DATE)
+    message = str(e.value)
+    assert "SDE." + SHORT_NAME in message and "delete it by hand" in message.lower()
+    assert "test_user" not in message and "test_value" not in message
+    assert e.value.__cause__ is failure and deleted == []
+
+@pytest.fixture
+def edit_session(monkeypatch):
+    """write_versioned against fakes: 4 rows insert and are found after the save.
+    Change the entries of the returned namespace to make a step fail."""
+    fake = types.SimpleNamespace(calls=[], deleted=[], counts=[0, 4], insert_error=None, save_error=None)
+
+    class Editor:
+        def __init__(self, workspace):
+            fake.workspace = workspace
+        def startEditing(self, *args):
+            fake.calls.append(("startEditing", *args))
+        def startOperation(self):
+            fake.calls.append(("startOperation",))
+        def stopOperation(self):
+            fake.calls.append(("stopOperation",))
+        def abortOperation(self):
+            fake.calls.append(("abortOperation",))
+            raise RuntimeError("a second failure must not hide the first")
+        def stopEditing(self, save):
+            fake.calls.append(("stopEditing", save))
+            if save and fake.save_error:
+                raise fake.save_error
+
+    def insert(target, staged):
+        fake.target = target
+        if fake.insert_error:
+            raise fake.insert_error
+        return 4
+
+    connection_file = os.path.join("C:\\", "connections", "History.sde")
+    monkeypatch.setattr(arcpy.da, "Editor", Editor)
+    monkeypatch.setattr(arcpy.management, "DeleteVersion", lambda *a, **k: fake.deleted.append(a))
+    monkeypatch.setattr(hu, "create_edit_version", lambda run_date: ("SDE." + SHORT_NAME, connection_file))
+    monkeypatch.setattr(hu, "insert_staged", insert)
+    monkeypatch.setattr(hu, "year_rows_exist", lambda fc, year: fake.counts.pop(0))
+    fake.connection_file = connection_file
+    return fake
+
+def test_write_versioned_saves_once(edit_session):
+    assert hu.write_versioned("staged", RUN_DATE, 4) == ("SDE." + SHORT_NAME, 4)
+    assert edit_session.calls == [("startEditing", False, True), ("startOperation",),
+                                  ("stopOperation",), ("stopEditing", True)]
+    assert edit_session.workspace == edit_session.connection_file
+    assert edit_session.target.startswith(edit_session.connection_file + os.sep)
+
+def test_write_versioned_failed_insert_saves_nothing(edit_session):
+    edit_session.insert_error = OSError("insert failed")
+    with pytest.raises(RuntimeError) as e:
+        hu.write_versioned("staged", RUN_DATE, 4)
+    assert edit_session.calls[-2:] == [("abortOperation",), ("stopEditing", False)]
+    assert ("stopEditing", True) not in edit_session.calls and edit_session.deleted == []
+    assert "SDE." + SHORT_NAME in str(e.value) and "no saved rows" in str(e.value)
+    assert e.value.__cause__ is edit_session.insert_error
+
+def test_write_versioned_failed_save_does_not_claim_it_is_empty(edit_session):
+    edit_session.save_error = OSError("save failed")
+    with pytest.raises(RuntimeError) as e:
+        hu.write_versioned("staged", RUN_DATE, 4)
+    assert edit_session.calls[-1] == ("stopEditing", False) and edit_session.deleted == []
+    assert "inspect" in str(e.value).lower() and "no saved rows" not in str(e.value)
+
+def test_write_versioned_existing_rows_stop_before_editing(edit_session):
+    edit_session.counts = [9]
+    with pytest.raises(RuntimeError) as e:
+        hu.write_versioned("staged", RUN_DATE, 4)
+    assert edit_session.calls == [] and "9 rows" in str(e.value.__cause__)
+
+@pytest.mark.parametrize("saved, rows_staged", [(3, 4), (4, 5)])
+def test_write_versioned_checks_the_saved_rows(edit_session, saved, rows_staged):
+    edit_session.counts = [0, saved]
+    with pytest.raises(RuntimeError) as e:
+        hu.write_versioned("staged", RUN_DATE, rows_staged)
+    assert "inspect" in str(e.value).lower() and "SDE." + SHORT_NAME in str(e.value)
+    assert edit_session.deleted == []
