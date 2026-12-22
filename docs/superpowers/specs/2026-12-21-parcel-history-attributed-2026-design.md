@@ -106,8 +106,13 @@ For each new 2026 APN, the script looks for predecessors among the retired 2025 
 gone from Parcel_Master):
 
 - Genealogy table, read after `Genealogy_Update.py` has run: rows where `apn_new` is the new
-  APN and `apn_old` is a retired 2025 APN. Carries `event_type`, `is_primary`, `overlap_pct`,
+  APN and `apn_old` is a 2025 APN. Carries `event_type`, `is_primary`, `overlap_pct`,
   `source`, and `verified`.
+- The old APN is usually retired, but not always. When a parcel is split and the parent keeps
+  its number, the parent is still active in 2026 and keeps its 2025 units through the same APN
+  carry over. Those rows are listed too, marked `old_apn_status = active`, because someone may
+  need to move units from the parent to the new child by hand. (Amended during the build,
+  Dec. 21, 2026.)
 
 The same lookup runs from the other side for each retired 2025 APN that has nonzero units.
 This script does no spatial pairing of its own. Pair detection lives in `Genealogy_Update.py`
@@ -117,8 +122,9 @@ with source NONE.
 **Outputs** (dated, in `outputs/`, gitignored)
 
 - `new_apns_2026.csv`: one row per new APN and candidate predecessor. New APN, old APN,
-  genealogy source (or NONE), event type, `is_primary`, overlap percent, and the old APN's
-  2025 residential, TAU, and CFA values. This is the manual update list.
+  genealogy source (or NONE), event type, `is_primary`, overlap percent, the old APN's
+  2025 residential, TAU, and CFA values, and `old_apn_status` (retired or active). This is the
+  manual update list.
 - `retired_2025_apns_with_units.csv`: every 2025 APN with nonzero values that is gone in 2026,
   its values, and its candidate successors. Every row here needs a home before the version is
   posted.
