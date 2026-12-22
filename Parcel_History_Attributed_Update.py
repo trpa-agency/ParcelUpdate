@@ -4,13 +4,18 @@ Parcel_Master is staged into a scratch feature class shaped like the history
 layer, last year's development units are carried over to the same APN, and the
 new and retired APNs are written to review lists with a QA summary.
 
+With --write the staged rows are then inserted in a new dated version of the
+geodatabase. The script stops there: staff update units by hand, then reconcile
+and post. An existing version is never deleted.
+
 Run Genealogy_Update.py first: the review lists take predecessors and
 successors from the genealogy table.
 
     PY Parcel_History_Attributed_Update.py            dry run: stages and writes the CSVs
-    PY Parcel_History_Attributed_Update.py --write    versioned insert (not available yet)
+    PY Parcel_History_Attributed_Update.py --write    versioned insert
 """
 import argparse
+import contextlib
 import datetime
 import logging
 import os
@@ -29,6 +34,7 @@ from parcel_history_lib import (
     clean_apn,
     dated_output_path,
     get_logger,
+    load_credentials,
     send_email,
     to_code,
     units_balance,
@@ -42,6 +48,11 @@ SCRATCH_GDB = r"C:\temp\gis\Workspace.gdb"
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
 HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
+SERVER_NAME = "sql12"
+DATABASE_NAME = "sde"
+PARENT_VERSION = "SDE.DEFAULT"
+CONNECTION_DIR = "db_connections"
+CONNECTION_NAME = "HistoryAttributedConnectionFile.sde"
 TABULAR_SDE = "db_connections/ConnectionFile_Tabular.sde"
 GENEALOGY_TABLE_NAME = "Tahoe_APN_Genealogy"
 TAZ_SOURCE = "https://maps.trpa.org/server/rest/services/Transportation_Planning/MapServer/6"
@@ -188,10 +199,100 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
     return staged_fc, stats
 
 
+def year_rows_exist(history_fc: str, year: int) -> int:
+    """Number of rows already in the history layer for one year."""
+    with arcpy.da.SearchCursor(history_fc, ["YEAR"], f"YEAR = {year}") as cursor:
+        return sum(1 for _ in cursor)
+
+
+def insert_staged(target_fc: str, staged_fc: str) -> int:
+    """Insert every staged row into the target and return the number inserted."""
+    rows = 0
+    with arcpy.da.SearchCursor(staged_fc, STAGED_FIELDS()) as source, \
+            arcpy.da.InsertCursor(target_fc, STAGED_FIELDS()) as target:
+        for row in source:
+            target.insertRow(row)
+            rows += 1
+            if rows % 5000 == 0:
+                log.info("Inserted %s rows", rows)
+    log.info("Inserted %s rows in total", rows)
+    return rows
+
+
+def create_edit_version(run_date: datetime.date) -> tuple[str, str]:
+    """Create the dated edit version and a connection file pointed at it.
+
+    Returns the full version name and the history layer path in that version.
+    """
+    short_name = f"Parcel_History_Attributed_{run_date:%Y-%m-%d}"
+    version_name_full = "SDE." + short_name
+    if any(v.name == version_name_full for v in arcpy.da.ListVersions(VECTOR_SDE)):
+        raise SystemExit(
+            f"Version {version_name_full} already exists and may hold manual edits. "
+            "It was not changed. Post or remove it by hand before running again.")
+
+    # Read the credentials first, so a bad passwords.txt leaves no empty version.
+    creds = load_credentials(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "passwords.txt"))
+    username, password = creds["sde_username"], creds["sde_password"]
+
+    arcpy.management.CreateVersion(VECTOR_SDE, PARENT_VERSION, short_name, "PUBLIC")
+    log.info("Created version %s", version_name_full)
+
+    os.makedirs(CONNECTION_DIR, exist_ok=True)
+    connection_file = os.path.join(CONNECTION_DIR, CONNECTION_NAME)
+    if os.path.exists(connection_file):
+        os.remove(connection_file)
+    arcpy.management.CreateDatabaseConnection(
+        out_folder_path=CONNECTION_DIR,
+        out_name=CONNECTION_NAME,
+        database_platform="SQL_SERVER",
+        instance=SERVER_NAME,
+        database=DATABASE_NAME,
+        account_authentication="DATABASE_AUTH",
+        username=username,
+        password=password,
+        version_type="TRANSACTIONAL",
+        version=version_name_full,
+    )
+    history_fc = os.path.join(connection_file, "SDE.Parcels", "SDE.Parcel_History_Attributed")
+    return version_name_full, history_fc
+
+
+def write_versioned(staged_fc: str, run_date: datetime.date) -> tuple[str, int]:
+    """Insert the staged rows in a new edit version.
+
+    Returns the full version name and the number of rows inserted. The version
+    is left for staff to edit, reconcile, and post.
+    """
+    version_name_full, history_fc = create_edit_version(run_date)
+    existing = year_rows_exist(history_fc, YEAR)
+    if existing:
+        raise SystemExit(f"Version {version_name_full} already has {existing} rows "
+                         f"for {YEAR}. Nothing was inserted.")
+
+    editor = arcpy.da.Editor(os.path.join(CONNECTION_DIR, CONNECTION_NAME))
+    editor.startEditing(False, True)
+    try:
+        editor.startOperation()
+        rows = insert_staged(history_fc, staged_fc)
+        editor.stopOperation()
+        editor.stopEditing(True)
+    except BaseException:
+        # Save nothing. A second failure here must not hide the first one.
+        with contextlib.suppress(Exception):
+            editor.stopEditing(False)
+        log.warning("No rows were saved. Version %s was kept.", version_name_full)
+        raise
+    return version_name_full, rows
+
+
 def run(write: bool, paths: dict | None = None) -> dict:
-    """Stage this year's rows and write the review lists and QA summary."""
-    if write:
-        raise NotImplementedError("The versioned write is not available yet; run without --write.")
+    """Stage this year's rows and write the review lists and QA summary.
+
+    With write, also insert the staged rows once the checks pass. A
+    "WRITE_TARGET" entry in paths (tests) replaces the versioned insert.
+    """
     config = {
         "PARCEL_MASTER": PARCEL_MASTER,
         "HISTORY_ATTRIBUTED": HISTORY_ATTRIBUTED,
@@ -285,10 +386,28 @@ def run(write: bool, paths: dict | None = None) -> dict:
     if dup_prev > 0:
         blocking.append(f"{dup_prev} APNs appear more than once in {PREVIOUS_YEAR}.")
 
-    return {"rows_staged": len(staged), "same_apn": metrics["same_apn"],
-            "new_apn": len(new_apns), "retired_apn": len(retired),
-            "retired_with_units": len(retired_units), "balance": totals["balance"],
-            "blocking": blocking, "written": False, "version": None}
+    for sentence in blocking:
+        log.warning(sentence)
+
+    result = {"rows_staged": len(staged), "same_apn": metrics["same_apn"],
+              "new_apn": len(new_apns), "retired_apn": len(retired),
+              "retired_with_units": len(retired_units), "balance": totals["balance"],
+              "blocking": blocking, "written": False, "version": None}
+    if not write:
+        return result
+
+    if blocking:
+        raise SystemExit("Nothing was written. " + " ".join(blocking))
+    existing = year_rows_exist(history, YEAR)
+    if existing:
+        raise SystemExit(f"Nothing was written. Parcel_History_Attributed already has "
+                         f"{existing} rows for {YEAR}.")
+    if "WRITE_TARGET" in config:
+        insert_staged(config["WRITE_TARGET"], staged_fc)
+    else:
+        result["version"], _ = write_versioned(staged_fc, run_date)
+    result["written"] = True
+    return result
 
 
 def main():
@@ -309,6 +428,9 @@ def main():
 
     recap = "\n".join([f"Parcel history update {YEAR} ({mode})"]
                       + [f"{key}: {value}" for key, value in result.items()])
+    if args.write:
+        recap += (f"\n\nEdits are in version {result['version']}. Update units for the "
+                  "parcels in the review lists, then reconcile and post.")
     log.info(recap)
     send_email(f"Parcel history update succeeded ({mode})", recap, RECEIVER_EMAIL)
 

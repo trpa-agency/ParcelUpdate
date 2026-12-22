@@ -101,3 +101,40 @@ def test_missing_source_field_stops_with_its_name(world, gdb, make_fc):
     with pytest.raises(SystemExit) as e:
         hu.run(write=False, paths=world)
     assert "PLAN_ID" in str(e.value)
+
+def count(fc, year):
+    return sum(1 for _ in arcpy.da.SearchCursor(fc, ["APN"], f"YEAR = {year}"))
+
+def test_write_inserts_staged_rows_into_target(world):
+    world["WRITE_TARGET"] = world["HISTORY_ATTRIBUTED"]
+    result = hu.run(write=True, paths=world)
+    assert result["written"] is True and count(world["HISTORY_ATTRIBUTED"], 2026) == 4
+    assert count(world["HISTORY_ATTRIBUTED"], 2025) == 3 and count(world["HISTORY_ATTRIBUTED"], 2024) == 1
+    row = next(arcpy.da.SearchCursor(world["HISTORY_ATTRIBUTED"],
+               ["Residential_Units", "TAZ", "SHAPE@AREA"], "YEAR = 2026 AND APN = 'K'"))
+    assert row == (1, 369.0, 100.0)
+
+def test_year_rows_exist_blocks(world):
+    world["WRITE_TARGET"] = world["HISTORY_ATTRIBUTED"]
+    hu.run(write=True, paths=world)
+    with pytest.raises(SystemExit) as e:
+        hu.run(write=True, paths=world)
+    assert "2026" in str(e.value) and count(world["HISTORY_ATTRIBUTED"], 2026) == 4
+
+def test_blocking_issue_stops_write(world, make_fc):
+    world["WRITE_TARGET"] = world["HISTORY_ATTRIBUTED"]
+    world["PARCEL_MASTER"] = make_fc(world["SCRATCH_GDB"], "Parcel_Master_bad2", MASTER_FIELDS,
+                                     [master_row(0, "K", county="Alpine", juris="Alpine")])
+    with pytest.raises(SystemExit) as e:
+        hu.run(write=True, paths=world)
+    assert "Alpine" in str(e.value) and count(world["HISTORY_ATTRIBUTED"], 2026) == 0
+
+def test_existing_version_is_never_deleted(monkeypatch):
+    import datetime as dt, types
+    name = "SDE.Parcel_History_Attributed_2026-12-31"
+    deleted = []
+    monkeypatch.setattr(arcpy.da, "ListVersions", lambda ws: [types.SimpleNamespace(name=name)])
+    monkeypatch.setattr(arcpy.management, "DeleteVersion", lambda *a, **k: deleted.append(a))
+    with pytest.raises(SystemExit) as e:
+        hu.create_edit_version(dt.date(2026, 12, 31))
+    assert "manual edits" in str(e.value) and deleted == []
