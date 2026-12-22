@@ -3,6 +3,8 @@ Parcel_History_Attributed_Update.py.
 
 No arcpy import here, so everything in this module can be tested with plain pytest.
 """
+from __future__ import annotations
+
 import datetime
 import logging
 import os
@@ -13,12 +15,24 @@ from email.mime.text import MIMEText
 
 import pandas as pd
 
+# Defaults are anchored here so the scripts behave the same from any directory.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
+OUT_DIR = os.path.join(SCRIPT_DIR, "outputs")
+
 
 def clean_apn(value) -> str | None:
     """Return the APN as a stripped string, or None for null, NaN, or blank."""
     if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
         return None
     return str(value).strip() or None
+
+
+def first_few(values, limit: int) -> str:
+    """The first limit values as text, and how many more there are."""
+    values = [str(value) for value in values]
+    more = [f"and {len(values) - limit} more"] if len(values) > limit else []
+    return ", ".join(values[:limit] + more)
 
 
 def load_credentials(path: str) -> dict[str, str]:
@@ -34,14 +48,18 @@ def load_credentials(path: str) -> dict[str, str]:
     return creds
 
 
-def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
-    """Logger that writes to the console and a timestamped file in log_dir."""
+def get_logger(name: str, log_dir: str = LOG_DIR) -> logging.Logger:
+    """Logger that writes to the console and a timestamped file in log_dir.
+
+    This module's own messages go to the same two places."""
     os.makedirs(log_dir, exist_ok=True)
     logger = logging.getLogger(name)
-    logger.setLevel(logging.INFO)
-    for handler in list(logger.handlers):
-        logger.removeHandler(handler)
-        handler.close()
+    lib_logger = logging.getLogger(__name__)
+    for target in (logger, lib_logger):
+        target.setLevel(logging.INFO)
+        for handler in list(target.handlers):
+            target.removeHandler(handler)
+            handler.close()
 
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
@@ -52,10 +70,11 @@ def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
     for handler in handlers:
         handler.setFormatter(formatter)
         logger.addHandler(handler)
+        lib_logger.addHandler(handler)
     return logger
 
 
-def dated_output_path(stem: str, out_dir: str = "outputs",
+def dated_output_path(stem: str, out_dir: str = OUT_DIR,
                       today: datetime.date | None = None) -> str:
     """Return <out_dir>/<stem>_<YYYY-MM-DD>.csv, creating out_dir."""
     os.makedirs(out_dir, exist_ok=True)
@@ -72,7 +91,7 @@ def send_email(subject: str, body: str, receiver: str,
         msg["To"] = receiver
         msg["Subject"] = subject
         msg.attach(MIMEText(body, "plain"))
-        with smtplib.SMTP("mail.smtp2go.com", 25) as smtp:
+        with smtplib.SMTP("mail.smtp2go.com", 25, timeout=30) as smtp:
             smtp.ehlo()
             smtp.starttls()
             smtp.sendmail(sender, receiver, msg.as_string())
@@ -126,7 +145,8 @@ def select_change_sets(
 
 
 def filter_pairs(overlaps_df: pd.DataFrame, threshold: float = 0.5) -> pd.DataFrame:
-    """Keep pairs where either parcel's overlap share reaches the threshold."""
+    """Keep pairs where either parcel's overlap share reaches the threshold.
+    APNs must already be cleaned."""
     enough = ((overlaps_df["share_old"] >= threshold)
               | (overlaps_df["share_new"] >= threshold))
     differs = overlaps_df["apn_old"] != overlaps_df["apn_new"]
@@ -134,7 +154,8 @@ def filter_pairs(overlaps_df: pd.DataFrame, threshold: float = 0.5) -> pd.DataFr
 
 
 def classify_events(pairs_df: pd.DataFrame) -> pd.DataFrame:
-    """Group pairs that share a parcel into events and describe each event."""
+    """Group pairs that share a parcel into events and describe each event.
+    The input has one row per (apn_old, apn_new), with APNs already cleaned."""
     out = pairs_df.reset_index(drop=True).copy()
 
     # Union-find. Nodes carry their side so old and new APNs never mix.
@@ -192,12 +213,15 @@ def confidence_for(share_old: float, share_new: float, many_to_many: bool) -> st
 def build_table_rows(
     events_df: pd.DataFrame, retired: dict, apns_prev: set[str],
     apns_master: set[str], el_dorado_apns: set[str],
-    run_date: datetime.date, default_year: int,
+    run_date: datetime.date, default_year: int, new: dict | None = None,
 ) -> pd.DataFrame:
-    """Shape classified pairs into genealogy table rows."""
+    """Shape classified pairs into genealogy table rows. APNs must already be
+    cleaned. The change date is the retired APN's discovery date, or the new
+    APN's (from new) when the retired APN has none."""
+    new = new or {}
     rows = []
     for pair in events_df.itertuples(index=False):
-        found = retired.get(pair.apn_old)
+        found = retired.get(pair.apn_old) or new.get(pair.apn_new)
         rows.append({
             "event_id": pair.event_id,
             "apn_old": pair.apn_old,
@@ -230,7 +254,8 @@ def build_table_rows(
 
 def drop_known_pairs(rows_df: pd.DataFrame,
                      existing_pairs: set[tuple[str, str]]) -> pd.DataFrame:
-    """Remove rows whose (apn_old, apn_new) is already in the table."""
+    """Remove rows whose (apn_old, apn_new) is already in the table.
+    APNs must already be cleaned on both sides."""
     fresh = [pair not in existing_pairs
              for pair in zip(rows_df["apn_old"], rows_df["apn_new"])]
     return rows_df[pd.Series(fresh, index=rows_df.index, dtype=bool)]
@@ -296,7 +321,8 @@ def to_code(value, kind: str) -> str | None:
 def carry_units(master_apns: list[str | None],
                 units_prev: dict[str, Units]) -> list[Units]:
     """Previous units aligned with master_apns. A repeated APN gets its units on
-    the first occurrence only, so totals are not counted twice."""
+    the first occurrence only, so totals are not counted twice. The keys of
+    units_prev must already be cleaned APNs."""
     seen = set()
     carried = []
     for apn in map(clean_apn, master_apns):
@@ -325,11 +351,12 @@ def _units_fields(units: Units | None) -> dict:
 
 def _review_frame(rows: list[dict], columns: list[str],
                   sort_by: tuple[str, str]) -> pd.DataFrame:
-    """Sorted review rows with whole-number unit columns."""
+    """Sorted review rows with whole-number unit and flag columns."""
     rows = sorted(rows, key=lambda r: tuple(r[c] or "" for c in sort_by))
     # object dtype keeps None as None and whole numbers as int
     out = pd.DataFrame(rows, columns=columns, dtype=object)
-    return out.astype({"res_prev": "Int64", "tau_prev": "Int64"})
+    whole = [c for c in ("res_prev", "tau_prev", "is_primary", "verified") if c in columns]
+    return out.astype(dict.fromkeys(whole, "Int64"))
 
 
 def build_new_apn_review(
@@ -337,7 +364,8 @@ def build_new_apn_review(
     units_prev: dict[str, Units],
 ) -> pd.DataFrame:
     """Each new APN with its predecessors and their previous units. A
-    predecessor is retired, or active when it kept its APN (parent of a split)."""
+    predecessor is retired, or active when it kept its APN (parent of a split).
+    APNs in the sets and in units_prev must already be cleaned."""
     rows = []
     for record in _genealogy_records(genealogy_df):
         old, new = record["apn_old"], record["apn_new"]
@@ -357,7 +385,8 @@ def build_retired_review(
     retired_units: dict[str, Units], master_apns: set[str],
     genealogy_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Each retired APN with its previous units and successors in Parcel_Master."""
+    """Each retired APN with its previous units and successors in Parcel_Master.
+    APNs in retired_units and master_apns must already be cleaned."""
     rows = []
     for record in _genealogy_records(genealogy_df):
         if record["apn_old"] in retired_units and record["apn_new"] in master_apns:

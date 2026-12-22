@@ -62,6 +62,14 @@ def test_retired_review():
     assert rows[0] == ["OLD", 2, 5, 0.0, "", "NONE", "", ""]     # successor GONE is not in master
     assert [r[4] for r in rows[1:]] == ["S1", "S2"]
 
+def test_review_flags_stay_whole_numbers_with_nulls():
+    gen = GEN.assign(is_primary=[1, 0, 1, None], verified=[0, None, 0, 1])     # float columns with NaN
+    out = lib.build_new_apn_review({"S1", "S2", "FRESH"}, {"S", "OLD"}, gen, UNITS)
+    assert str(out.is_primary.dtype) == "Int64" and str(out.verified.dtype) == "Int64"
+    assert "1.0" not in out[["is_primary", "verified"]].to_csv()
+    ret = lib.build_retired_review({"S": UNITS["S"], "OLD": UNITS["OLD"]}, {"S1", "S2"}, gen)
+    assert str(ret.is_primary.dtype) == "Int64" and "verified" not in ret.columns
+
 def test_units_balance():
     assert lib.units_balance((10, 5, 100.0), (6, 5, 60.0), (4, 0, 40.0)) == (0, 0, 0.0)
     assert lib.units_balance((10, 5, 100.0), (6, 5, 60.0), (3, 0, 40.0)) == (1, 0, 0.0)
