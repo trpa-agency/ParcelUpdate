@@ -682,6 +682,7 @@ git commit -m "Add Parcel_History_Attributed_Update dry run: staging, review lis
   - Constants: `SERVER_NAME = "sql12"`, `DATABASE_NAME = "sde"`, `PARENT_VERSION = "SDE.DEFAULT"`, `CONNECTION_DIR = "db_connections"`, `CONNECTION_NAME = "HistoryAttributedConnectionFile.sde"`.
   - `year_rows_exist(history_fc: str, year: int) -> int`: row count for that year.
   - `insert_staged(target_fc: str, staged_fc: str) -> int`: insert cursor over `STAGED_FIELDS()` from staged to target; returns rows inserted. Logs progress every 5,000 rows.
+  - Amended during the build: the existing-version check matches any version whose short name starts with `Parcel_History_Attributed_` (any date, any owner), not only today's; see the design's amendments.
   - `create_edit_version(run_date: datetime.date) -> tuple[str, str]`: returns `(version_name_full, versioned_history_fc_path)`. Version short name is `Parcel_History_Attributed_<YYYY-MM-DD>`, full name `SDE.<short name>`. The version check comes first, before credentials are read: if that version is already in `arcpy.da.ListVersions(VECTOR_SDE)`, raise `SystemExit` with a message that contains the version name and the words "manual edits". Otherwise `arcpy.management.CreateVersion(VECTOR_SDE, PARENT_VERSION, short_name, "PUBLIC")` and `arcpy.management.CreateDatabaseConnection` into `CONNECTION_DIR/CONNECTION_NAME` (`SQL_SERVER`, `DATABASE_AUTH`, credentials from `passwords.txt`, `version_type="TRANSACTIONAL"`, `version=version_name_full`), deleting a stale connection file of that name first.
   - `write_versioned(staged_fc: str, run_date: datetime.date) -> tuple[str, int]`: calls `create_edit_version`; stops with `SystemExit` if `year_rows_exist` on the versioned path is nonzero; opens `arcpy.da.Editor(connection_file)`, `startEditing(False, True)`, `startOperation()`, `insert_staged`, `stopOperation()`, `stopEditing(True)`. On any exception, `stopEditing(False)` and re-raise. Returns `(version_name_full, rows_inserted)`.
   - `run(write=True, ...)`: after the dry run steps, stop with `SystemExit` listing `blocking` if it is not empty; stop if `year_rows_exist(HISTORY_ATTRIBUTED, YEAR)` is nonzero on the default version. Then, when `paths` contains `"WRITE_TARGET"` (tests only), call `insert_staged(paths["WRITE_TARGET"], staged_fc)` directly; otherwise call `write_versioned`. The result has `written = True` and the version name (`None` in the test path).
@@ -752,6 +753,14 @@ git commit -m "Add versioned write mode to Parcel_History_Attributed_Update"
 ### Task 7: Server run (manual, on the machine with `F:\GIS\PARCELUPDATE` and `passwords.txt`)
 
 Nothing here can run on the development machine. Each step is run by the analyst and checked before the next.
+
+Before starting:
+
+- Run the scripts from the repo folder with the ArcGIS Pro Python (`PY`).
+- Close any `outputs/*.csv` file that is open in Excel before a `--write` run. A locked file stops the run.
+- Do not run `Parcel_History.py` for a new year between Step 6 and the post in Step 7. When it adds a new year field it unregisters the `SDE.Parcels` feature dataset as versioned (`NO_KEEP_EDIT`), which discards edits in unposted child versions, including the 2026 rows and the manual unit edits. Confirm the current year field already exists in `SDE.Parcel_History` before Step 6.
+- If a `--write` fails after it has created the version, the error names the version. Confirm in ArcGIS Pro that it holds no 2026 rows, delete it by hand, fix the cause, and rerun. The script never deletes a version.
+- If a genealogy `--write` fails partway, compare the table with the `_written_` CSV before any rerun.
 
 - [ ] **Step 1: Genealogy dry run**
 

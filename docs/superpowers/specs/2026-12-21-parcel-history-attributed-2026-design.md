@@ -78,6 +78,15 @@ file. Success or failure email with a recap, as in `Parcel_History.py`.
   connection file pointed at it, opens an `arcpy.da.Editor` session, and inserts the staged
   rows. Any error discards the edit session.
 - `--write` stops if `YEAR = 2026` rows already exist in DEFAULT or in the version.
+- `--write` also stops if any version named `Parcel_History_Attributed_<anything>` exists,
+  if the QA summary has a blocking problem, if the layer is not registered as versioned, or
+  if the new connection file does not point at the new version. After the insert is saved
+  it counts the 2026 rows in the version and compares that with the rows staged. (Amended
+  during the build, Dec. 21, 2026.)
+- Blocking problems: a nonzero unit balance, unmapped county or jurisdiction values,
+  duplicate APNs in the 2025 rows, fractional unit values, no 2025 rows, a staged row count
+  that differs from Parcel_Master or from 2025 by more than `MAX_ROW_CHANGE`, and more null
+  TAZ values than `MAX_NULL_TAZ`.
 
 **Attributes**
 
