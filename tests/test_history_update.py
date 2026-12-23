@@ -225,6 +225,7 @@ def test_genealogy_table_is_resolved_before_the_slow_steps(monkeypatch):
     def not_found(*args):
         raise SystemExit("Table not found")
     monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(hu, "ensure_scratch_gdb", lambda path: None)
     monkeypatch.setattr(hu, "check_source_fields", lambda master, history: [])
     monkeypatch.setattr(hu, "resolve_table", not_found)
     monkeypatch.setattr(hu, "read_units", lambda *a: pytest.fail("a slow step ran first"))

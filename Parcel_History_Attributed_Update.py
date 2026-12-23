@@ -249,6 +249,7 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
     with arcpy.da.SearchCursor(master_fc, read_fields,
                                spatial_reference=spatial_reference) as cursor:
         parcels = [dict(zip(read_fields, row)) for row in cursor]
+    log.info("Read %s parcels from Parcel_Master. Writing them to the staging layer", len(parcels))
     for parcel in parcels:
         parcel["APN"] = clean_apn(parcel["APN"])
     # Largest polygon first within an APN, so carry_units gives it the units.
@@ -511,9 +512,14 @@ def run(write: bool, paths: dict | None = None) -> dict:
     genealogy_table = resolve_table(tabular, GENEALOGY_TABLE_NAME, GENEALOGY_REVIEW_FIELDS)
     warn_spatial_reference(master, history)
 
+    log.info("Inputs checked. Reading %s units from the history layer", PREVIOUS_YEAR)
     units_prev, dup_prev = read_units(history, PREVIOUS_YEAR)
+    log.info("Read units for %s APNs. Finding the TAZ of each parcel", len(units_prev))
     taz = taz_by_oid(master, config["TAZ_SOURCE"], scratch)
+    log.info("Found a TAZ for %s parcels. Staging %s rows from Parcel_Master", len(taz), YEAR)
     staged_fc, stats = stage_rows(master, history, taz, units_prev, scratch, YEAR)
+    log.info("Staged %s rows in %s. Building the review lists and QA summary",
+             stats["rows"], staged_fc)
     staged = table_to_df(staged_fc, ["APN", "COUNTY", "JURISDICTION"] + UNIT_FIELDS)
 
     master_apns = {clean_apn(apn) for apn in staged["APN"]} - {None}
