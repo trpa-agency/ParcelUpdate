@@ -1,7 +1,7 @@
 """Add this year's parcel update APN changes to the Tahoe APN Genealogy table.
 
 Retired and new APNs come from the Parcel_APN_NewOld log table and from comparing
-the previous year of Parcel_History_Attributed with Parcel_Master. They are paired
+the previous year of Parcel_Development_History with Parcel_Master. They are paired
 by polygon overlap, and pairs not already in the genealogy table are appended.
 
 Run this before Parcel_History_Attributed_Update.py.
@@ -49,7 +49,8 @@ SPATIAL_REFERENCE = 26910
 SCRATCH_GDB = r"C:\temp\gis\ParcelHistoryAttributed.gdb"
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
-HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
+HISTORY_LAYER = "Parcel_Development_History"  # same as Parcel_History_Attributed_Update.py
+HISTORY_ATTRIBUTED = VECTOR_SDE + rf"\SDE.Parcels\SDE.{HISTORY_LAYER}"
 PARCEL_HISTORY = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History"
 TABULAR_SDE = os.path.join(SCRIPT_DIR, "db_connections", "ConnectionFile_Tabular.sde")
 OUT_DIR = os.path.join(SCRIPT_DIR, "outputs")

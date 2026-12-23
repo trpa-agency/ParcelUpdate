@@ -1,6 +1,6 @@
 """Read-only comparison of the parcel history layers in SDE.Parcels.
 
-Lists every feature class in the feature dataset with "histor" in its name, shows the
+For Parcel_History_Attributed and Parcel_Development_History, shows the
 rows per year and the unit totals for each, lists the edit versions, and compares the
 previous year's units APN by APN between Parcel_History_Attributed and
 Parcel_Development_History. Nothing is edited.
@@ -29,11 +29,12 @@ log = logging.getLogger("compare_history_layers")
 
 
 def history_layers(workspace: str, dataset: str) -> dict[str, str]:
-    """Short name to full path, for feature classes with 'histor' in the name."""
+    """Short name to full path, for the two layers being compared."""
     with arcpy.EnvManager(workspace=workspace):
         names = arcpy.ListFeatureClasses(feature_dataset=dataset) or []
     folder = os.path.join(workspace, dataset) if dataset else workspace
-    return {n.split(".")[-1]: os.path.join(folder, n) for n in names if "histor" in n.lower()}
+    return {n.split(".")[-1]: os.path.join(folder, n) for n in names
+            if n.split(".")[-1] in (LAYER_A, LAYER_B)}
 
 
 def describe_layer(name: str, path: str) -> pd.DataFrame:
