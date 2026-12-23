@@ -189,6 +189,7 @@ def test_failed_append_names_the_written_csv(monkeypatch, caplog):
 @pytest.mark.parametrize("empty, named", [("history", "2025"), ("master", "Parcel_Master")])
 def test_empty_input_stops_run(monkeypatch, empty, named):
     monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(gu, "ensure_scratch_gdb", lambda path: None)
     monkeypatch.setattr(gu, "resolve_table", lambda workspace, name, fields: name)
     monkeypatch.setattr(gu, "read_apn_set", lambda fc, where=None: set() if fc == empty else {"A"})
     with pytest.raises(SystemExit) as e:
