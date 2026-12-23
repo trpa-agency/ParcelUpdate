@@ -64,6 +64,20 @@ def test_dry_run_stages_rows_and_carries_same_apn_units(world):
     assert s["K"] == (2026, "WA", "WA", 369.0, 1, 0, 0.0, "1 Main St", None)
     assert s["S1"][4:7] == (0, 0, 0.0) and s["S2"][4:7] == (0, 0, 0.0)
 
+def test_staging_layer_is_built_without_a_template(world, monkeypatch):
+    # On the server CreateFeatureclass rejects the history layer as a template (ERROR 000732).
+    real = arcpy.management.CreateFeatureclass
+    def no_template(*args, **kwargs):
+        assert len(args) <= 3 and "template" not in kwargs
+        return real(*args, **kwargs)
+    monkeypatch.setattr(arcpy.management, "CreateFeatureclass", no_template)
+    hu.run(write=False, paths=world)
+    fc = world["SCRATCH_GDB"] + "/Parcel_History_Attributed_2026_staged"
+    staged_fields = {f.name: (f.type, f.length) for f in arcpy.ListFields(fc)}
+    for f in arcpy.ListFields(world["HISTORY_ATTRIBUTED"]):
+        if f.type not in ("OID", "Geometry") and f.editable:
+            assert staged_fields[f.name] == (f.type, f.length)
+
 def test_county_names_become_codes_and_far_parcel_has_null_taz(world):
     hu.run(write=False, paths=world)
     assert staged(world)["FAR"][1:4] == ("EL", "CSLT", None)

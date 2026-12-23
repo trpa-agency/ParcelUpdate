@@ -192,16 +192,57 @@ def taz_by_oid(master_fc: str, taz_source: str, scratch_gdb: str) -> dict[int, f
         return {oid: taz for oid, taz in cursor if taz is not None}
 
 
+# arcpy Field.type to the type name AddFields takes.
+ADD_FIELD_TYPES = {
+    "String": "TEXT", "Integer": "LONG", "SmallInteger": "SHORT", "BigInteger": "BIGINTEGER",
+    "Double": "DOUBLE", "Single": "FLOAT", "Date": "DATE", "DateOnly": "DATEONLY",
+}
+
+
+def create_staged_fc(history_fc: str, scratch_gdb: str, name: str) -> str:
+    """Empty scratch feature class with the history layer's attribute fields.
+
+    The fields are added one definition at a time from the history layer's field list. The
+    history layer is not used as a template, because CreateFeatureclass does not accept it
+    as one on the server (ERROR 000732). Object ID, geometry, global ID, and read-only
+    fields are left out; none of them is staged."""
+    required = {f.lower() for f in STAGED_FIELDS() if f != "SHAPE@"}
+    definitions, unsupported, skipped = [], [], []
+    for field in arcpy.ListFields(history_fc):
+        if field.type in ("OID", "Geometry", "GlobalID") or not field.editable:
+            continue
+        if field.type not in ADD_FIELD_TYPES:
+            target = unsupported if field.name.lower() in required else skipped
+            target.append(f"{field.name} ({field.type})")
+            continue
+        definition = [field.name, ADD_FIELD_TYPES[field.type], field.aliasName]
+        if field.type == "String":
+            definition.append(field.length)
+        definitions.append(definition)
+    if unsupported:
+        raise SystemExit("Parcel_History_Attributed has fields of a type this script cannot "
+                         "stage: " + ", ".join(unsupported))
+    if skipped:
+        log.info("Fields left out of the staging layer: %s", ", ".join(skipped))
+
+    described = arcpy.Describe(history_fc)
+    arcpy.management.CreateFeatureclass(
+        scratch_gdb, name, "POLYGON",
+        has_m="ENABLED" if described.hasM else "DISABLED",
+        has_z="ENABLED" if described.hasZ else "DISABLED",
+        spatial_reference=arcpy.SpatialReference(SPATIAL_REFERENCE))
+    staged_fc = os.path.join(scratch_gdb, name)
+    arcpy.management.AddFields(staged_fc, definitions)
+    return staged_fc
+
+
 def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
                units_prev: dict[str, Units], scratch_gdb: str,
                year: int) -> tuple[str, dict]:
-    """Build this year's rows in a scratch copy of the history schema."""
+    """Build this year's rows in a scratch feature class with the history layer's fields."""
     spatial_reference = arcpy.SpatialReference(SPATIAL_REFERENCE)
-    name = f"Parcel_History_Attributed_{year}_staged"
-    staged_fc = os.path.join(scratch_gdb, name)
-    arcpy.management.CreateFeatureclass(
-        scratch_gdb, name, "POLYGON", template=history_fc,
-        spatial_reference=spatial_reference)
+    staged_fc = create_staged_fc(history_fc, scratch_gdb,
+                                 f"Parcel_History_Attributed_{year}_staged")
 
     copied = copy_fields()
     read_fields = ["OID@", "SHAPE@", "APN", "COUNTY", "JURISDICTION"] + copied
