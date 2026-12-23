@@ -318,6 +318,31 @@ def to_code(value, kind: str) -> str | None:
     return code
 
 
+MISSING_TEXT = {"", "N/A", "NA", "NONE", "NULL"}
+
+
+def is_missing(value) -> bool:
+    """True for None, NaN, blank text, and text that stands for no value, such as N/A."""
+    if value is None or value != value:
+        return True
+    return str(value).strip().upper() in MISSING_TEXT
+
+
+def to_whole_number(value) -> int | None:
+    """Whole number, zero or more, from a number or from text such as '12' or '12.0'.
+
+    None when the value is missing or is not a whole number."""
+    if is_missing(value) or isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        return None
+    if number != number or number < 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
 def carry_units(master_apns: list[str | None],
                 units_prev: dict[str, Units]) -> list[Units]:
     """Previous units aligned with master_apns. A repeated APN gets its units on

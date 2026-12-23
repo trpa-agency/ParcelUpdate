@@ -38,9 +38,11 @@ from parcel_history_lib import (
     dated_output_path,
     first_few,
     get_logger,
+    is_missing,
     load_credentials,
     send_email,
     to_code,
+    to_whole_number,
     units_balance,
 )
 
@@ -79,6 +81,10 @@ ASSESSOR_FIELDS = [
     "EXISTING_LANDUSE", "AS_SUM", "TAX_SUM", "YEAR_BUILT",
 ]
 UNIT_FIELDS = ["Residential_Units", "TouristAccommodation_Units", "CommercialFloorArea_SqFt"]
+# The assessor's unit count is text in Parcel_Master (digits or N/A) and a whole number in
+# the history layer. It is filled with the other assessor fields (COPY_ASSESSOR_FIELDS).
+ASSESSOR_UNITS_SOURCE = "UNITS"
+ASSESSOR_UNITS_FIELD = "Assessor_Units"
 GENEALOGY_REVIEW_FIELDS = [
     "apn_old", "apn_new", "source", "event_type", "is_primary", "overlap_pct", "verified",
 ]
@@ -101,7 +107,14 @@ def copy_fields() -> list[str]:
 def STAGED_FIELDS() -> list[str]:
     """Insert field list for both staging and the SDE write."""
     return (["SHAPE@", "YEAR", "APN"] + copy_fields()
-            + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS)
+            + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS
+            + ([ASSESSOR_UNITS_FIELD] if COPY_ASSESSOR_FIELDS else []))
+
+
+def master_fields() -> list[str]:
+    """Attribute fields read from Parcel_Master."""
+    return (["APN", "COUNTY", "JURISDICTION"] + copy_fields()
+            + ([ASSESSOR_UNITS_SOURCE] if COPY_ASSESSOR_FIELDS else []))
 
 
 def check_shared_constants() -> None:
@@ -118,7 +131,7 @@ def check_shared_constants() -> None:
 def check_source_fields(master_fc: str, history_fc: str) -> list[str]:
     """One message per field missing from either input. Empty means ready."""
     checks = [
-        ("Parcel_Master", master_fc, ["APN", "COUNTY", "JURISDICTION"] + copy_fields()),
+        ("Parcel_Master", master_fc, master_fields()),
         ("Parcel_History_Attributed", history_fc,
          [f for f in STAGED_FIELDS() if f != "SHAPE@"]),
     ]
@@ -245,7 +258,7 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
                                  f"Parcel_History_Attributed_{year}_staged")
 
     copied = copy_fields()
-    read_fields = ["OID@", "SHAPE@", "APN", "COUNTY", "JURISDICTION"] + copied
+    read_fields = ["OID@", "SHAPE@"] + master_fields()
     with arcpy.da.SearchCursor(master_fc, read_fields,
                                spatial_reference=spatial_reference) as cursor:
         parcels = [dict(zip(read_fields, row)) for row in cursor]
@@ -259,7 +272,10 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
     carried = carry_units([p["APN"] for p in parcels], units_prev)
     unmapped = {"COUNTY": set(), "JURISDICTION": set()}
     null_taz = 0
-    with arcpy.da.InsertCursor(staged_fc, STAGED_FIELDS()) as cursor:
+    unreadable_units = set()
+    staged_fields = STAGED_FIELDS()
+    filled = Counter()
+    with arcpy.da.InsertCursor(staged_fc, staged_fields) as cursor:
         for parcel, units in zip(parcels, carried):
             codes = {}
             for field, values in unmapped.items():
@@ -269,10 +285,18 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
                     values.add(raw)
             zone = taz.get(parcel["OID@"])
             null_taz += zone is None
-            cursor.insertRow(
-                [parcel["SHAPE@"], year, parcel["APN"]]
-                + [parcel[field] for field in copied]
-                + [codes["COUNTY"], codes["JURISDICTION"], zone, *units])
+            row = ([parcel["SHAPE@"], year, parcel["APN"]]
+                   + [parcel[field] for field in copied]
+                   + [codes["COUNTY"], codes["JURISDICTION"], zone, *units])
+            if COPY_ASSESSOR_FIELDS:
+                raw_units = parcel[ASSESSOR_UNITS_SOURCE]
+                assessor_units = to_whole_number(raw_units)
+                if assessor_units is None and not is_missing(raw_units):
+                    unreadable_units.add(str(raw_units).strip())
+                row.append(assessor_units)
+            cursor.insertRow(row)
+            filled.update(field for field, value in zip(staged_fields, row)
+                          if field != "SHAPE@" and not is_missing(value))
 
     apn_counts = Counter(p["APN"] for p in parcels if p["APN"] is not None)
     duplicates = sorted(apn for apn, count in apn_counts.items() if count > 1)
@@ -284,6 +308,10 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
         "unmapped_county": sorted(unmapped["COUNTY"]),
         "unmapped_jurisdiction": sorted(unmapped["JURISDICTION"]),
         "null_taz": null_taz,
+        "unreadable_assessor_units": sorted(unreadable_units),
+        # Rows with a value, for each staged attribute field.
+        "filled": {field: filled[field] for field in staged_fields
+                   if field not in ("SHAPE@", "YEAR")},
     }
     return staged_fc, stats
 
@@ -568,6 +596,9 @@ def run(write: bool, paths: dict | None = None) -> dict:
     for i, unit in enumerate(("res", "tau", "cfa")):
         for part, values in totals.items():
             metrics[f"{unit}_{part}"] = values[i]
+    metrics["unreadable_assessor_units_values"] = "; ".join(stats["unreadable_assessor_units"])
+    for field, count in stats["filled"].items():
+        metrics[f"filled_{field}"] = count
 
     new_review.to_csv(out_path(f"new_apns_{YEAR}"), index=False)
     retired_review.to_csv(out_path(f"retired_{PREVIOUS_YEAR}_apns_with_units"), index=False)
@@ -583,6 +614,10 @@ def run(write: bool, paths: dict | None = None) -> dict:
     for kind, values in unmapped.items():
         if values:
             log.warning("%d unknown %s values: %s", len(values), kind, first_few(values, 50))
+    if stats["unreadable_assessor_units"]:
+        log.warning("%s values in Parcel_Master that are not whole numbers were left null in %s: %s",
+                    ASSESSOR_UNITS_SOURCE, ASSESSOR_UNITS_FIELD,
+                    first_few(stats["unreadable_assessor_units"], 50))
 
     blocking = find_blocking(metrics, totals["balance"], count_fractional(previous_rows),
                              unmapped, dup_prev)

@@ -13,14 +13,15 @@ TEXT = ["APN", "COUNTY", "JURISDICTION", "REGIONAL_LANDUSE", "PLAN_ID", "PLAN_NA
         "COUNTY_LANDUSE_DESCRIPTION", "EXISTING_LANDUSE", "YEAR_BUILT"]
 NUM = [("WITHIN_TRPA_BNDY", "SHORT"), ("PARCEL_ACRES", "DOUBLE"), ("PARCEL_SQFT", "DOUBLE"),
        ("WITHIN_BONUSUNIT_BNDY", "SHORT"), ("PPNO", "DOUBLE"), ("AS_SUM", "LONG"), ("TAX_SUM", "LONG")]
-MASTER_FIELDS = [(f, "TEXT") for f in TEXT] + NUM
-HIST_FIELDS = MASTER_FIELDS + [("YEAR", "LONG"), ("TAZ", "DOUBLE"), ("Residential_Units", "LONG"),
+ATTRIBUTE_FIELDS = [(f, "TEXT") for f in TEXT] + NUM
+MASTER_FIELDS = ATTRIBUTE_FIELDS + [("UNITS", "TEXT")]   # the assessor's unit count is text
+HIST_FIELDS = ATTRIBUTE_FIELDS + [("YEAR", "LONG"), ("TAZ", "DOUBLE"), ("Residential_Units", "LONG"),
                                ("TouristAccommodation_Units", "LONG"), ("CommercialFloorArea_SqFt", "DOUBLE"),
                                ("Assessor_Units", "LONG")]
 
-def master_row(x, apn, county="Washoe County", juris="WA", address="1 Main St"):
+def master_row(x, apn, county="Washoe County", juris="WA", address="1 Main St", units=None):
     vals = {f: None for f, _ in MASTER_FIELDS}
-    vals.update(APN=apn, COUNTY=county, JURISDICTION=juris, APO_ADDRESS=address, PLAN_ID="P1",
+    vals.update(APN=apn, COUNTY=county, JURISDICTION=juris, APO_ADDRESS=address, PLAN_ID="P1", UNITS=units,
                 WITHIN_TRPA_BNDY=1, PARCEL_ACRES=0.02, PARCEL_SQFT=1076.0)
     return (x, 0, x + 10, 10, *[vals[f] for f, _ in MASTER_FIELDS])
 
@@ -113,6 +114,29 @@ def test_assessor_fields_can_be_turned_off(world, monkeypatch):
     monkeypatch.setattr(hu, "COPY_ASSESSOR_FIELDS", False)
     hu.run(write=False, paths=world)
     assert staged(world)["K"][7] is None                          # APO_ADDRESS left null
+
+def test_assessor_units_come_from_master_units(world, make_fc, caplog):
+    world["PARCEL_MASTER"] = make_fc(
+        world["SCRATCH_GDB"], "Parcel_Master_units", MASTER_FIELDS,
+        [master_row(0, "K", units="3"), master_row(20, "S1", units="N/A"),
+         master_row(30, "S2", units="x2"), master_row(500, "FAR", units="0")])
+    with caplog.at_level(logging.WARNING):
+        hu.run(write=False, paths=world)
+    s = staged(world)
+    assert [s[apn][8] for apn in ("K", "S1", "S2", "FAR")] == [3, None, None, 0]
+    qa = out_csv(world, "qa_summary").set_index("metric").value
+    assert qa["unreadable_assessor_units_values"] == "x2" and "x2" in caplog.text
+    assert (qa["filled_APN"], qa["filled_Assessor_Units"], qa["filled_TAZ"]) == ("4", "2", "3")
+    assert (qa["filled_APO_ADDRESS"], qa["filled_TOWN_CENTER"]) == ("4", "0")
+
+def test_assessor_units_stay_null_when_assessor_fields_are_off(world, make_fc, monkeypatch):
+    monkeypatch.setattr(hu, "COPY_ASSESSOR_FIELDS", False)
+    # Parcel_Master does not need a UNITS field when the assessor fields are off.
+    world["PARCEL_MASTER"] = make_fc(world["SCRATCH_GDB"], "Parcel_Master_no_units", ATTRIBUTE_FIELDS,
+                                     [master_row(0, "K")[:-1]])
+    hu.run(write=False, paths=world)
+    assert staged(world)["K"][8] is None
+    assert "filled_Assessor_Units" not in set(out_csv(world, "qa_summary").metric)
 
 def test_missing_source_field_stops_with_its_name(world, gdb, make_fc):
     world["PARCEL_MASTER"] = make_fc(gdb, "Parcel_Master_thin", [("APN", "TEXT")], [(0, 0, 10, 10, "K")])
