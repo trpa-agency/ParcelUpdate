@@ -13,14 +13,15 @@ TEXT = ["APN", "COUNTY", "JURISDICTION", "REGIONAL_LANDUSE", "PLAN_ID", "PLAN_NA
         "COUNTY_LANDUSE_DESCRIPTION", "EXISTING_LANDUSE", "YEAR_BUILT"]
 NUM = [("WITHIN_TRPA_BNDY", "SHORT"), ("PARCEL_ACRES", "DOUBLE"), ("PARCEL_SQFT", "DOUBLE"),
        ("WITHIN_BONUSUNIT_BNDY", "SHORT"), ("PPNO", "DOUBLE"), ("AS_SUM", "LONG"), ("TAX_SUM", "LONG")]
-MASTER_FIELDS = [(f, "TEXT") for f in TEXT] + NUM
-HIST_FIELDS = MASTER_FIELDS + [("YEAR", "LONG"), ("TAZ", "DOUBLE"), ("Residential_Units", "LONG"),
+ATTRIBUTE_FIELDS = [(f, "TEXT") for f in TEXT] + NUM
+MASTER_FIELDS = ATTRIBUTE_FIELDS + [("UNITS", "TEXT")]   # the assessor's unit count is text
+HIST_FIELDS = ATTRIBUTE_FIELDS + [("YEAR", "LONG"), ("TAZ", "DOUBLE"), ("Residential_Units", "LONG"),
                                ("TouristAccommodation_Units", "LONG"), ("CommercialFloorArea_SqFt", "DOUBLE"),
                                ("Assessor_Units", "LONG")]
 
-def master_row(x, apn, county="Washoe County", juris="WA", address="1 Main St"):
+def master_row(x, apn, county="Washoe County", juris="WA", address="1 Main St", units=None):
     vals = {f: None for f, _ in MASTER_FIELDS}
-    vals.update(APN=apn, COUNTY=county, JURISDICTION=juris, APO_ADDRESS=address, PLAN_ID="P1",
+    vals.update(APN=apn, COUNTY=county, JURISDICTION=juris, APO_ADDRESS=address, PLAN_ID="P1", UNITS=units,
                 WITHIN_TRPA_BNDY=1, PARCEL_ACRES=0.02, PARCEL_SQFT=1076.0)
     return (x, 0, x + 10, 10, *[vals[f] for f, _ in MASTER_FIELDS])
 
@@ -49,7 +50,7 @@ def world(gdb, make_fc, make_table, tmp_path):
             "SCRATCH_GDB": gdb, "OUT_DIR": str(tmp_path / "outputs")}
 
 def staged(world):
-    fc = world["SCRATCH_GDB"] + "/Parcel_History_Attributed_2026_staged"
+    fc = world["SCRATCH_GDB"] + "/Parcel_Development_History_2026_staged"
     f = ["APN", "YEAR", "COUNTY", "JURISDICTION", "TAZ", "Residential_Units", "TouristAccommodation_Units",
          "CommercialFloorArea_SqFt", "APO_ADDRESS", "Assessor_Units"]
     return {r[0]: r[1:] for r in arcpy.da.SearchCursor(fc, f)}
@@ -63,6 +64,20 @@ def test_dry_run_stages_rows_and_carries_same_apn_units(world):
     assert result["rows_staged"] == 4 and result["written"] is False
     assert s["K"] == (2026, "WA", "WA", 369.0, 1, 0, 0.0, "1 Main St", None)
     assert s["S1"][4:7] == (0, 0, 0.0) and s["S2"][4:7] == (0, 0, 0.0)
+
+def test_staging_layer_is_built_without_a_template(world, monkeypatch):
+    # On the server CreateFeatureclass rejects the history layer as a template (ERROR 000732).
+    real = arcpy.management.CreateFeatureclass
+    def no_template(*args, **kwargs):
+        assert len(args) <= 3 and "template" not in kwargs
+        return real(*args, **kwargs)
+    monkeypatch.setattr(arcpy.management, "CreateFeatureclass", no_template)
+    hu.run(write=False, paths=world)
+    fc = world["SCRATCH_GDB"] + "/Parcel_Development_History_2026_staged"
+    staged_fields = {f.name: (f.type, f.length) for f in arcpy.ListFields(fc)}
+    for f in arcpy.ListFields(world["HISTORY_ATTRIBUTED"]):
+        if f.type not in ("OID", "Geometry") and f.editable:
+            assert staged_fields[f.name] == (f.type, f.length)
 
 def test_county_names_become_codes_and_far_parcel_has_null_taz(world):
     hu.run(write=False, paths=world)
@@ -99,6 +114,29 @@ def test_assessor_fields_can_be_turned_off(world, monkeypatch):
     monkeypatch.setattr(hu, "COPY_ASSESSOR_FIELDS", False)
     hu.run(write=False, paths=world)
     assert staged(world)["K"][7] is None                          # APO_ADDRESS left null
+
+def test_assessor_units_come_from_master_units(world, make_fc, caplog):
+    world["PARCEL_MASTER"] = make_fc(
+        world["SCRATCH_GDB"], "Parcel_Master_units", MASTER_FIELDS,
+        [master_row(0, "K", units="3"), master_row(20, "S1", units="N/A"),
+         master_row(30, "S2", units="x2"), master_row(500, "FAR", units="0")])
+    with caplog.at_level(logging.WARNING):
+        hu.run(write=False, paths=world)
+    s = staged(world)
+    assert [s[apn][8] for apn in ("K", "S1", "S2", "FAR")] == [3, None, None, 0]
+    qa = out_csv(world, "qa_summary").set_index("metric").value
+    assert qa["unreadable_assessor_units_values"] == "x2" and "x2" in caplog.text
+    assert (qa["filled_APN"], qa["filled_Assessor_Units"], qa["filled_TAZ"]) == ("4", "2", "3")
+    assert (qa["filled_APO_ADDRESS"], qa["filled_TOWN_CENTER"]) == ("4", "0")
+
+def test_assessor_units_stay_null_when_assessor_fields_are_off(world, make_fc, monkeypatch):
+    monkeypatch.setattr(hu, "COPY_ASSESSOR_FIELDS", False)
+    # Parcel_Master does not need a UNITS field when the assessor fields are off.
+    world["PARCEL_MASTER"] = make_fc(world["SCRATCH_GDB"], "Parcel_Master_no_units", ATTRIBUTE_FIELDS,
+                                     [master_row(0, "K")[:-1]])
+    hu.run(write=False, paths=world)
+    assert staged(world)["K"][8] is None
+    assert "filled_Assessor_Units" not in set(out_csv(world, "qa_summary").metric)
 
 def test_missing_source_field_stops_with_its_name(world, gdb, make_fc):
     world["PARCEL_MASTER"] = make_fc(gdb, "Parcel_Master_thin", [("APN", "TEXT")], [(0, 0, 10, 10, "K")])
@@ -160,7 +198,7 @@ def test_duplicate_and_blank_apns_in_master(world, make_fc, caplog):
                                      [sized("S", 5), sized("S", 20), sized("  ", 10)])
     with caplog.at_level(logging.WARNING):
         result = hu.run(write=False, paths=world)
-    fc = world["SCRATCH_GDB"] + "/Parcel_History_Attributed_2026_staged"
+    fc = world["SCRATCH_GDB"] + "/Parcel_Development_History_2026_staged"
     rows = sorted(arcpy.da.SearchCursor(fc, ["SHAPE@AREA", "Residential_Units", "TouristAccommodation_Units"],
                                         "APN = 'S'"))
     assert rows == [(50.0, 0, 0), (200.0, 4, 2)]          # the larger polygon holds the units
@@ -178,6 +216,8 @@ def blocking(balance=(0, 0, 0.0), fractional=0, unmapped=None, dup_prev=(), **me
 
 @pytest.mark.parametrize("problem, words", [
     ({"rows_previous_year": 0}, ["no rows for 2025"]),
+    ({"res_previous_year": 0, "tau_previous_year": 0, "cfa_previous_year": 0.0},
+     ["no development units for 2025"]),
     ({"rows_staged": 0, "rows_master": 0}, ["No rows were staged"]),
     ({"rows_master": 61501}, ["61500", "61501"]),
     ({"rows_previous_year": 56499}, ["61500", "56499", "5000"]),
@@ -190,6 +230,7 @@ def blocking(balance=(0, 0, 0.0), fractional=0, unmapped=None, dup_prev=(), **me
 ])
 def test_find_blocking(problem, words):
     assert blocking() == [] and blocking(rows_previous_year=56500) == []
+    assert blocking(res_previous_year=0, tau_previous_year=0, cfa_previous_year=5.0) == []
     text = " ".join(blocking(**problem))
     assert all(word in text for word in words) and "A10" not in text
 
@@ -199,7 +240,7 @@ def test_count_fractional():
 
 @pytest.mark.parametrize("name, value", [
     ("YEAR", 2030), ("VECTOR_SDE", "other"), ("TABULAR_SDE", "other"),
-    ("GENEALOGY_TABLE_NAME", "other"), ("SCRATCH_GDB", "other"), ("SPATIAL_REFERENCE", 4326)])
+    ("GENEALOGY_TABLE_NAME", "other"), ("HISTORY_LAYER", "other"), ("SCRATCH_GDB", "other"), ("SPATIAL_REFERENCE", 4326)])
 def test_shared_constants_must_match(monkeypatch, name, value):
     hu.check_shared_constants()
     monkeypatch.setattr(hu, name, value)
@@ -211,6 +252,7 @@ def test_genealogy_table_is_resolved_before_the_slow_steps(monkeypatch):
     def not_found(*args):
         raise SystemExit("Table not found")
     monkeypatch.setattr(arcpy, "Exists", lambda path: True)
+    monkeypatch.setattr(hu, "ensure_scratch_gdb", lambda path: None)
     monkeypatch.setattr(hu, "check_source_fields", lambda master, history: [])
     monkeypatch.setattr(hu, "resolve_table", not_found)
     monkeypatch.setattr(hu, "read_units", lambda *a: pytest.fail("a slow step ran first"))
@@ -224,7 +266,7 @@ def test_input_warnings(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         hu.warn_spatial_reference("master", "history")
         hu.warn_genealogy_source(pd.DataFrame({"source": ["ACCELA", None]}))
-    assert "Parcel_History_Attributed" in caplog.text and "3857" in caplog.text
+    assert "Parcel_Development_History" in caplog.text and "3857" in caplog.text
     assert "Parcel_Master" not in caplog.text and "PARCEL_UPDATE" in caplog.text
     caplog.clear()
     hu.warn_genealogy_source(pd.DataFrame({"source": ["ACCELA", "PARCEL_UPDATE"]}))
@@ -262,14 +304,14 @@ def fake_versions(monkeypatch, names):
     return deleted
 
 def test_existing_version_is_never_deleted(monkeypatch):
-    deleted = fake_versions(monkeypatch, ["SDE.Parcel_History_Attributed_2026-12-31"])
+    deleted = fake_versions(monkeypatch, ["SDE.Parcel_Development_History_2026-12-31"])
     with pytest.raises(SystemExit) as e:
         hu.create_edit_version(dt.date(2026, 12, 31))
     assert "manual edits" in str(e.value) and deleted == []
 
 def test_version_from_another_day_stops_run(monkeypatch):
-    names = ["TRPA.parcel_history_attributed_2026-12-05", "SDE.DEFAULT",
-             "SDE.Parcel_History_Attributed_2026-12-01"]
+    names = ["TRPA.parcel_development_history_2026-12-05", "SDE.DEFAULT",
+             "SDE.Parcel_Development_History_2026-12-01"]
     deleted = fake_versions(monkeypatch, names)
     with pytest.raises(SystemExit) as e:
         hu.create_edit_version(dt.date(2026, 12, 31))
@@ -305,16 +347,16 @@ def fake_create(monkeypatch, tmp_path, names, owner="SDE", versioned=True, conne
     return created, connections
 
 def test_unrelated_version_does_not_stop_run(monkeypatch, tmp_path):
-    names = ["SDE.Parcel_History_2026-12-01", "SDE.DEFAULT"]
+    names = ["SDE.Parcel_History_Attributed_2026-12-23", "SDE.DEFAULT"]
     deleted = fake_versions(monkeypatch, names)
     created, connections = fake_create(monkeypatch, tmp_path, names)
     name, _ = hu.create_edit_version(dt.date(2026, 12, 31))
-    assert name == "SDE.Parcel_History_Attributed_2026-12-31"
-    assert [c[2] for c in created] == ["Parcel_History_Attributed_2026-12-31"]
+    assert name == "SDE.Parcel_Development_History_2026-12-31"
+    assert [c[2] for c in created] == ["Parcel_Development_History_2026-12-31"]
     assert [c["version"] for c in connections] == [name] and deleted == []
 
 RUN_DATE = dt.date(2026, 12, 31)
-SHORT_NAME = "Parcel_History_Attributed_2026-12-31"
+SHORT_NAME = "Parcel_Development_History_2026-12-31"
 
 def test_version_name_comes_from_the_geodatabase(monkeypatch, tmp_path):
     names = ["SDE.DEFAULT"]

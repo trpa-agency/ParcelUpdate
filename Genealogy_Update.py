@@ -1,7 +1,7 @@
 """Add this year's parcel update APN changes to the Tahoe APN Genealogy table.
 
 Retired and new APNs come from the Parcel_APN_NewOld log table and from comparing
-the previous year of Parcel_History_Attributed with Parcel_Master. They are paired
+the previous year of Parcel_Development_History with Parcel_Master. They are paired
 by polygon overlap, and pairs not already in the genealogy table are appended.
 
 Run this before Parcel_History_Attributed_Update.py.
@@ -44,10 +44,13 @@ PREVIOUS_YEAR = YEAR - 1
 START_DATE = datetime.date(YEAR, 1, 1)
 OVERLAP_THRESHOLD = 0.5
 SPATIAL_REFERENCE = 26910
-SCRATCH_GDB = r"C:\temp\gis\Workspace.gdb"
+# Not C:\temp\gis\Workspace.gdb: Parcel_History.py uses that one, and these scripts overwrite
+# their scratch outputs.
+SCRATCH_GDB = r"C:\temp\gis\ParcelHistoryAttributed.gdb"
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
-HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
+HISTORY_LAYER = "Parcel_Development_History"  # same as Parcel_History_Attributed_Update.py
+HISTORY_ATTRIBUTED = VECTOR_SDE + rf"\SDE.Parcels\SDE.{HISTORY_LAYER}"
 PARCEL_HISTORY = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History"
 TABULAR_SDE = os.path.join(SCRIPT_DIR, "db_connections", "ConnectionFile_Tabular.sde")
 OUT_DIR = os.path.join(SCRIPT_DIR, "outputs")
@@ -61,6 +64,21 @@ arcpy.env.overwriteOutput = True
 log = logging.getLogger("Genealogy_Update")
 
 
+def ensure_scratch_gdb(path: str) -> None:
+    """Create the scratch file geodatabase if it is missing, and stop if it cannot be written."""
+    try:
+        if not arcpy.Exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            arcpy.management.CreateFileGDB(os.path.dirname(path), os.path.basename(path))
+        probe = arcpy.management.CreateTable(path, "scratch_write_check")[0]
+        arcpy.management.Delete(probe)
+    except (arcpy.ExecuteError, OSError) as e:
+        raise SystemExit(
+            f"Scratch geodatabase {path} cannot be written. Close any ArcGIS Pro session or "
+            f"script using it, or delete the folder so it is created again, then rerun. "
+            f"Cause: {str(e).strip()}") from e
+
+
 def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
     """Full path of the table called name, ignoring any database and owner prefix."""
     if not arcpy.Exists(workspace):
@@ -70,7 +88,16 @@ def resolve_table(workspace: str, name: str, required_fields: list[str]) -> str:
     candidates = [t for t in tables if "geneal" in t.lower()]
     listing = f"Tables in {workspace} containing 'geneal': {', '.join(candidates) or 'none'}"
 
-    matches = [t for t in tables if t.split(".")[-1].lower() == name.lower()]
+    named = [t for t in tables if t.split(".")[-1].lower() == name.lower()]
+    # One owner.table can be listed twice, with and without a database prefix. Keep the
+    # shorter name for each owner; two different owners still stop the run below.
+    by_owner = {}
+    for t in sorted(named, key=len):
+        by_owner.setdefault(".".join(t.split(".")[-2:]).lower(), t)
+    matches = list(by_owner.values())
+    if len(matches) < len(named):
+        log.warning("Table %s is listed more than once (%s). Using %s",
+                    name, ", ".join(named), ", ".join(matches))
     if not matches:
         raise SystemExit(f"Table {name} not found. {listing}")
     if len(matches) > 1:
@@ -232,9 +259,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
     def out_path(stem):
         return dated_output_path(stem, out_dir=config["OUT_DIR"], today=run_date)
 
-    if not arcpy.Exists(scratch):
-        os.makedirs(os.path.dirname(scratch), exist_ok=True)
-        arcpy.management.CreateFileGDB(os.path.dirname(scratch), os.path.basename(scratch))
+    ensure_scratch_gdb(scratch)
     log_table = resolve_table(tabular, LOG_TABLE_NAME, ["APN", "Status", "DiscoveryDate"])
     genealogy_table = resolve_table(tabular, GENEALOGY_TABLE_NAME, GENEALOGY_COLUMNS)
 

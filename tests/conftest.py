@@ -92,6 +92,7 @@ def no_production(monkeypatch, tmp_path):
         "PARCEL_HISTORY": missing / "Vector.sde" / "Parcel_History",
         "TABULAR_SDE": missing / "Tabular.sde",
         "TAZ_SOURCE": missing / "TAZ",
+        "SCRATCH_GDB": missing / "Scratch.gdb",
     }
     for module_name in ("Genealogy_Update", "Parcel_History_Attributed_Update"):
         module = sys.modules.get(module_name)

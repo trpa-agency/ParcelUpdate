@@ -1,4 +1,4 @@
-"""Append this year's parcel snapshot to Parcel_History_Attributed.
+"""Append this year's parcel snapshot to Parcel_Development_History.
 
 Parcel_Master is staged into a scratch feature class shaped like the history
 layer, last year's development units are carried over to the same APN, and the
@@ -27,7 +27,7 @@ from collections import Counter
 import arcpy
 
 import Genealogy_Update
-from Genealogy_Update import resolve_table, table_to_df
+from Genealogy_Update import ensure_scratch_gdb, resolve_table, table_to_df
 from parcel_history_lib import (
     Units,
     build_new_apn_review,
@@ -38,9 +38,11 @@ from parcel_history_lib import (
     dated_output_path,
     first_few,
     get_logger,
+    is_missing,
     load_credentials,
     send_email,
     to_code,
+    to_whole_number,
     units_balance,
 )
 
@@ -52,14 +54,17 @@ COPY_ASSESSOR_FIELDS = True
 MAX_ROW_CHANGE = 5000  # rows staged compared with the previous year
 MAX_NULL_TAZ = 1000
 SPATIAL_REFERENCE = 26910
-SCRATCH_GDB = r"C:\temp\gis\Workspace.gdb"
+SCRATCH_GDB = r"C:\temp\gis\ParcelHistoryAttributed.gdb"  # same as Genealogy_Update.py
 VECTOR_SDE = r"F:\GIS\PARCELUPDATE\Workspace\Vector.sde"
 PARCEL_MASTER = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_Master"
-HISTORY_ATTRIBUTED = VECTOR_SDE + r"\SDE.Parcels\SDE.Parcel_History_Attributed"
+# The history layer that holds the development units and feeds the Cumulative_Accounting
+# map service. Not Parcel_History_Attributed, whose unit fields are empty.
+HISTORY_LAYER = "Parcel_Development_History"
+HISTORY_ATTRIBUTED = VECTOR_SDE + rf"\SDE.Parcels\SDE.{HISTORY_LAYER}"
 SERVER_NAME = "sql12"
 DATABASE_NAME = "sde"
 PARENT_VERSION = "SDE.DEFAULT"
-VERSION_PREFIX = "Parcel_History_Attributed_"
+VERSION_PREFIX = HISTORY_LAYER + "_"
 CONNECTION_DIR = os.path.join(SCRIPT_DIR, "db_connections")
 CONNECTION_NAME = "HistoryAttributedConnectionFile.sde"
 TABULAR_SDE = os.path.join(SCRIPT_DIR, "db_connections", "ConnectionFile_Tabular.sde")
@@ -79,12 +84,16 @@ ASSESSOR_FIELDS = [
     "EXISTING_LANDUSE", "AS_SUM", "TAX_SUM", "YEAR_BUILT",
 ]
 UNIT_FIELDS = ["Residential_Units", "TouristAccommodation_Units", "CommercialFloorArea_SqFt"]
+# The assessor's unit count is text in Parcel_Master (digits or N/A) and a whole number in
+# the history layer. It is filled with the other assessor fields (COPY_ASSESSOR_FIELDS).
+ASSESSOR_UNITS_SOURCE = "UNITS"
+ASSESSOR_UNITS_FIELD = "Assessor_Units"
 GENEALOGY_REVIEW_FIELDS = [
     "apn_old", "apn_new", "source", "event_type", "is_primary", "overlap_pct", "verified",
 ]
 # Constants that must be the same here and in Genealogy_Update.py.
 SHARED_CONSTANTS = [
-    "YEAR", "VECTOR_SDE", "TABULAR_SDE", "GENEALOGY_TABLE_NAME", "SCRATCH_GDB",
+    "YEAR", "VECTOR_SDE", "HISTORY_LAYER", "TABULAR_SDE", "GENEALOGY_TABLE_NAME", "SCRATCH_GDB",
     "SPATIAL_REFERENCE",
 ]
 
@@ -101,7 +110,14 @@ def copy_fields() -> list[str]:
 def STAGED_FIELDS() -> list[str]:
     """Insert field list for both staging and the SDE write."""
     return (["SHAPE@", "YEAR", "APN"] + copy_fields()
-            + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS)
+            + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS
+            + ([ASSESSOR_UNITS_FIELD] if COPY_ASSESSOR_FIELDS else []))
+
+
+def master_fields() -> list[str]:
+    """Attribute fields read from Parcel_Master."""
+    return (["APN", "COUNTY", "JURISDICTION"] + copy_fields()
+            + ([ASSESSOR_UNITS_SOURCE] if COPY_ASSESSOR_FIELDS else []))
 
 
 def check_shared_constants() -> None:
@@ -118,8 +134,8 @@ def check_shared_constants() -> None:
 def check_source_fields(master_fc: str, history_fc: str) -> list[str]:
     """One message per field missing from either input. Empty means ready."""
     checks = [
-        ("Parcel_Master", master_fc, ["APN", "COUNTY", "JURISDICTION"] + copy_fields()),
-        ("Parcel_History_Attributed", history_fc,
+        ("Parcel_Master", master_fc, master_fields()),
+        (HISTORY_LAYER, history_fc,
          [f for f in STAGED_FIELDS() if f != "SHAPE@"]),
     ]
     messages = []
@@ -131,7 +147,7 @@ def check_source_fields(master_fc: str, history_fc: str) -> list[str]:
 
 
 def warn_spatial_reference(master_fc: str, history_fc: str) -> None:
-    for label, fc in (("Parcel_Master", master_fc), ("Parcel_History_Attributed", history_fc)):
+    for label, fc in (("Parcel_Master", master_fc), (HISTORY_LAYER, history_fc)):
         code = arcpy.Describe(fc).spatialReference.factoryCode
         if code != SPATIAL_REFERENCE:
             log.warning("%s has spatial reference %s, not %s", label, code, SPATIAL_REFERENCE)
@@ -192,22 +208,64 @@ def taz_by_oid(master_fc: str, taz_source: str, scratch_gdb: str) -> dict[int, f
         return {oid: taz for oid, taz in cursor if taz is not None}
 
 
+# arcpy Field.type to the type name AddFields takes.
+ADD_FIELD_TYPES = {
+    "String": "TEXT", "Integer": "LONG", "SmallInteger": "SHORT", "BigInteger": "BIGINTEGER",
+    "Double": "DOUBLE", "Single": "FLOAT", "Date": "DATE", "DateOnly": "DATEONLY",
+}
+
+
+def create_staged_fc(history_fc: str, scratch_gdb: str, name: str) -> str:
+    """Empty scratch feature class with the history layer's attribute fields.
+
+    The fields are added one definition at a time from the history layer's field list. The
+    history layer is not used as a template, because CreateFeatureclass does not accept it
+    as one on the server (ERROR 000732). Object ID, geometry, global ID, and read-only
+    fields are left out; none of them is staged."""
+    required = {f.lower() for f in STAGED_FIELDS() if f != "SHAPE@"}
+    definitions, unsupported, skipped = [], [], []
+    for field in arcpy.ListFields(history_fc):
+        if field.type in ("OID", "Geometry", "GlobalID") or not field.editable:
+            continue
+        if field.type not in ADD_FIELD_TYPES:
+            target = unsupported if field.name.lower() in required else skipped
+            target.append(f"{field.name} ({field.type})")
+            continue
+        definition = [field.name, ADD_FIELD_TYPES[field.type], field.aliasName]
+        if field.type == "String":
+            definition.append(field.length)
+        definitions.append(definition)
+    if unsupported:
+        raise SystemExit(f"{HISTORY_LAYER} has fields of a type this script cannot "
+                         "stage: " + ", ".join(unsupported))
+    if skipped:
+        log.info("Fields left out of the staging layer: %s", ", ".join(skipped))
+
+    described = arcpy.Describe(history_fc)
+    arcpy.management.CreateFeatureclass(
+        scratch_gdb, name, "POLYGON",
+        has_m="ENABLED" if described.hasM else "DISABLED",
+        has_z="ENABLED" if described.hasZ else "DISABLED",
+        spatial_reference=arcpy.SpatialReference(SPATIAL_REFERENCE))
+    staged_fc = os.path.join(scratch_gdb, name)
+    arcpy.management.AddFields(staged_fc, definitions)
+    return staged_fc
+
+
 def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
                units_prev: dict[str, Units], scratch_gdb: str,
                year: int) -> tuple[str, dict]:
-    """Build this year's rows in a scratch copy of the history schema."""
+    """Build this year's rows in a scratch feature class with the history layer's fields."""
     spatial_reference = arcpy.SpatialReference(SPATIAL_REFERENCE)
-    name = f"Parcel_History_Attributed_{year}_staged"
-    staged_fc = os.path.join(scratch_gdb, name)
-    arcpy.management.CreateFeatureclass(
-        scratch_gdb, name, "POLYGON", template=history_fc,
-        spatial_reference=spatial_reference)
+    staged_fc = create_staged_fc(history_fc, scratch_gdb,
+                                 f"{HISTORY_LAYER}_{year}_staged")
 
     copied = copy_fields()
-    read_fields = ["OID@", "SHAPE@", "APN", "COUNTY", "JURISDICTION"] + copied
+    read_fields = ["OID@", "SHAPE@"] + master_fields()
     with arcpy.da.SearchCursor(master_fc, read_fields,
                                spatial_reference=spatial_reference) as cursor:
         parcels = [dict(zip(read_fields, row)) for row in cursor]
+    log.info("Read %s parcels from Parcel_Master. Writing them to the staging layer", len(parcels))
     for parcel in parcels:
         parcel["APN"] = clean_apn(parcel["APN"])
     # Largest polygon first within an APN, so carry_units gives it the units.
@@ -217,7 +275,10 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
     carried = carry_units([p["APN"] for p in parcels], units_prev)
     unmapped = {"COUNTY": set(), "JURISDICTION": set()}
     null_taz = 0
-    with arcpy.da.InsertCursor(staged_fc, STAGED_FIELDS()) as cursor:
+    unreadable_units = set()
+    staged_fields = STAGED_FIELDS()
+    filled = Counter()
+    with arcpy.da.InsertCursor(staged_fc, staged_fields) as cursor:
         for parcel, units in zip(parcels, carried):
             codes = {}
             for field, values in unmapped.items():
@@ -227,10 +288,18 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
                     values.add(raw)
             zone = taz.get(parcel["OID@"])
             null_taz += zone is None
-            cursor.insertRow(
-                [parcel["SHAPE@"], year, parcel["APN"]]
-                + [parcel[field] for field in copied]
-                + [codes["COUNTY"], codes["JURISDICTION"], zone, *units])
+            row = ([parcel["SHAPE@"], year, parcel["APN"]]
+                   + [parcel[field] for field in copied]
+                   + [codes["COUNTY"], codes["JURISDICTION"], zone, *units])
+            if COPY_ASSESSOR_FIELDS:
+                raw_units = parcel[ASSESSOR_UNITS_SOURCE]
+                assessor_units = to_whole_number(raw_units)
+                if assessor_units is None and not is_missing(raw_units):
+                    unreadable_units.add(str(raw_units).strip())
+                row.append(assessor_units)
+            cursor.insertRow(row)
+            filled.update(field for field, value in zip(staged_fields, row)
+                          if field != "SHAPE@" and not is_missing(value))
 
     apn_counts = Counter(p["APN"] for p in parcels if p["APN"] is not None)
     duplicates = sorted(apn for apn, count in apn_counts.items() if count > 1)
@@ -242,6 +311,10 @@ def stage_rows(master_fc: str, history_fc: str, taz: dict[int, float],
         "unmapped_county": sorted(unmapped["COUNTY"]),
         "unmapped_jurisdiction": sorted(unmapped["JURISDICTION"]),
         "null_taz": null_taz,
+        "unreadable_assessor_units": sorted(unreadable_units),
+        # Rows with a value, for each staged attribute field.
+        "filled": {field: filled[field] for field in staged_fields
+                   if field not in ("SHAPE@", "YEAR")},
     }
     return staged_fc, stats
 
@@ -314,7 +387,7 @@ def create_edit_version(run_date: datetime.date) -> tuple[str, str]:
             "if it is confirmed empty, then run again.")
     # On an unversioned layer the edit session would commit to the base table.
     if not arcpy.Describe(HISTORY_ATTRIBUTED).isVersioned:
-        raise SystemExit("Nothing was written. Parcel_History_Attributed is not versioned.")
+        raise SystemExit(f"Nothing was written. {HISTORY_LAYER} is not versioned.")
 
     # Everything that can fail early does so here, before the version exists.
     creds = load_credentials(os.path.join(SCRIPT_DIR, "passwords.txt"))
@@ -360,7 +433,7 @@ def write_versioned(staged_fc: str, run_date: datetime.date,
     is left for staff to edit, reconcile, and post.
     """
     version_name_full, connection_file = create_edit_version(run_date)
-    history_fc = os.path.join(connection_file, "SDE.Parcels", "SDE.Parcel_History_Attributed")
+    history_fc = os.path.join(connection_file, "SDE.Parcels", f"SDE.{HISTORY_LAYER}")
     inspect = (f"Version {version_name_full} needs inspection. Check its {YEAR} rows and "
                "delete it by hand before running --write again.")
     saving = False
@@ -405,7 +478,11 @@ def find_blocking(metrics: dict, balance: Units, fractional_rows: int,
     previous, staged = metrics["rows_previous_year"], metrics["rows_staged"]
     blocking = []
     if previous == 0:
-        blocking.append(f"Parcel_History_Attributed has no rows for {PREVIOUS_YEAR}.")
+        blocking.append(f"{HISTORY_LAYER} has no rows for {PREVIOUS_YEAR}.")
+    unit_totals = [metrics.get(f"{unit}_previous_year") for unit in ("res", "tau", "cfa")]
+    if previous and None not in unit_totals and not any(unit_totals):
+        blocking.append(f"{HISTORY_LAYER} has no development units for {PREVIOUS_YEAR}: every "
+                        "value is zero or null. Check that it is the layer that holds the units.")
     if staged == 0:
         blocking.append("No rows were staged from Parcel_Master.")
     if staged != metrics["rows_master"]:
@@ -418,7 +495,7 @@ def find_blocking(metrics: dict, balance: Units, fractional_rows: int,
         blocking.append(f"{metrics['null_taz']} parcels have no TAZ, "
                         f"more than the limit of {MAX_NULL_TAZ}.")
     if metrics["rows_existing_year"]:
-        blocking.append(f"Parcel_History_Attributed already has "
+        blocking.append(f"{HISTORY_LAYER} already has "
                         f"{metrics['rows_existing_year']} rows for {YEAR}.")
     if fractional_rows:
         blocking.append(f"{fractional_rows} rows for {PREVIOUS_YEAR} have residential or "
@@ -461,9 +538,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
     def out_path(stem):
         return dated_output_path(stem, out_dir=config["OUT_DIR"], today=run_date)
 
-    if not arcpy.Exists(scratch):
-        os.makedirs(os.path.dirname(scratch), exist_ok=True)
-        arcpy.management.CreateFileGDB(os.path.dirname(scratch), os.path.basename(scratch))
+    ensure_scratch_gdb(scratch)
     problems = check_source_fields(master, history)
     if problems:
         for message in problems:
@@ -472,9 +547,14 @@ def run(write: bool, paths: dict | None = None) -> dict:
     genealogy_table = resolve_table(tabular, GENEALOGY_TABLE_NAME, GENEALOGY_REVIEW_FIELDS)
     warn_spatial_reference(master, history)
 
+    log.info("Inputs checked. Reading %s units from the history layer", PREVIOUS_YEAR)
     units_prev, dup_prev = read_units(history, PREVIOUS_YEAR)
+    log.info("Read units for %s APNs. Finding the TAZ of each parcel", len(units_prev))
     taz = taz_by_oid(master, config["TAZ_SOURCE"], scratch)
+    log.info("Found a TAZ for %s parcels. Staging %s rows from Parcel_Master", len(taz), YEAR)
     staged_fc, stats = stage_rows(master, history, taz, units_prev, scratch, YEAR)
+    log.info("Staged %s rows in %s. Building the review lists and QA summary",
+             stats["rows"], staged_fc)
     staged = table_to_df(staged_fc, ["APN", "COUNTY", "JURISDICTION"] + UNIT_FIELDS)
 
     master_apns = {clean_apn(apn) for apn in staged["APN"]} - {None}
@@ -523,6 +603,9 @@ def run(write: bool, paths: dict | None = None) -> dict:
     for i, unit in enumerate(("res", "tau", "cfa")):
         for part, values in totals.items():
             metrics[f"{unit}_{part}"] = values[i]
+    metrics["unreadable_assessor_units_values"] = "; ".join(stats["unreadable_assessor_units"])
+    for field, count in stats["filled"].items():
+        metrics[f"filled_{field}"] = count
 
     new_review.to_csv(out_path(f"new_apns_{YEAR}"), index=False)
     retired_review.to_csv(out_path(f"retired_{PREVIOUS_YEAR}_apns_with_units"), index=False)
@@ -538,6 +621,10 @@ def run(write: bool, paths: dict | None = None) -> dict:
     for kind, values in unmapped.items():
         if values:
             log.warning("%d unknown %s values: %s", len(values), kind, first_few(values, 50))
+    if stats["unreadable_assessor_units"]:
+        log.warning("%s values in Parcel_Master that are not whole numbers were left null in %s: %s",
+                    ASSESSOR_UNITS_SOURCE, ASSESSOR_UNITS_FIELD,
+                    first_few(stats["unreadable_assessor_units"], 50))
 
     blocking = find_blocking(metrics, totals["balance"], count_fractional(previous_rows),
                              unmapped, dup_prev)
@@ -555,7 +642,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
         raise SystemExit("Nothing was written. " + " ".join(blocking))
     existing = year_rows_exist(history, YEAR)
     if existing:
-        raise SystemExit(f"Nothing was written. Parcel_History_Attributed already has "
+        raise SystemExit(f"Nothing was written. {HISTORY_LAYER} already has "
                          f"{existing} rows for {YEAR}.")
     if "WRITE_TARGET" in config:
         result["rows_inserted"] = insert_staged(config["WRITE_TARGET"], staged_fc)
@@ -569,7 +656,7 @@ def run(write: bool, paths: dict | None = None) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--write", action="store_true",
-                        help="insert into Parcel_History_Attributed (default is a dry run)")
+                        help=f"insert into {HISTORY_LAYER} (default is a dry run)")
     args = parser.parse_args()
     get_logger("Parcel_History_Attributed_Update")
     mode = "write" if args.write else "dry run"

@@ -19,6 +19,15 @@ def test_to_code():
     assert lib.to_code("El Dorado County", "jurisdiction") == "EL"
     assert lib.to_code("Carson City", "county") == "CC"
 
+def test_to_whole_number():
+    assert [lib.to_whole_number(v) for v in ("3", " 12 ", "0", 2, 4.0, "5.0")] == [3, 12, 0, 2, 4, 5]
+    for value in (None, "", "N/A", "n/a", "x2", "1.5", 1.5, -1, "-2", float("nan"), True):
+        assert lib.to_whole_number(value) is None
+
+def test_is_missing():
+    assert all(lib.is_missing(v) for v in (None, "", "  ", "N/A", "n/a", float("nan")))
+    assert not any(lib.is_missing(v) for v in ("x2", "0", 0, 0.0, "1.5"))
+
 def test_to_code_unmapped_returns_none():
     assert lib.to_code("Alpine", "county") is None
     assert lib.to_code(None, "jurisdiction") is None

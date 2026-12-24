@@ -23,7 +23,7 @@
 - Filter by APN sets in Python. Do not build SQL `IN (...)` lists.
 - Spatial reference for all scratch data: EPSG 26910.
 - Use `logging`, not `print`. No emojis. No README changes.
-- Scratch geodatabase: `C:\temp\gis\Workspace.gdb`, created if missing. Outputs go to `outputs/`, logs to `logs/`.
+- Scratch geodatabase: `C:\temp\gis\ParcelHistoryAttributed.gdb`, created if missing and checked for write access at startup (changed Dec. 22, 2026 from `C:\temp\gis\Workspace.gdb`, which `Parcel_History.py` uses). Outputs go to `outputs/`, logs to `logs/`.
 - `YEAR = 2026` and `PREVIOUS_YEAR = YEAR - 1` are constants at the top of each script.
 
 ## Review Focus
@@ -521,7 +521,7 @@ git commit -m "Add unit carry over, code conversion, and review list logic"
   - `ASSESSOR_FIELDS = ["PPNO", "APO_ADDRESS", "OWNERSHIP_TYPE", "COUNTY_LANDUSE_DESCRIPTION", "EXISTING_LANDUSE", "AS_SUM", "TAX_SUM", "YEAR_BUILT"]`
   - `UNIT_FIELDS = ["Residential_Units", "TouristAccommodation_Units", "CommercialFloorArea_SqFt"]`
   - `copy_fields() -> list[str]`: `SPATIAL_FIELDS`, plus `ASSESSOR_FIELDS` when `COPY_ASSESSOR_FIELDS`.
-  - `STAGED_FIELDS() -> list[str]`: `["SHAPE@", "YEAR", "APN"] + copy_fields() + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS`. This is the insert field list for both staging and the SDE write. `Assessor_Units`, `GlobalID`, and editor tracking fields are never in it.
+  - `STAGED_FIELDS() -> list[str]`: `["SHAPE@", "YEAR", "APN"] + copy_fields() + ["COUNTY", "JURISDICTION", "TAZ"] + UNIT_FIELDS`. This is the insert field list for both staging and the SDE write. `GlobalID` and editor tracking fields are never in it. Changed Dec. 23, 2026: `Assessor_Units` is added at the end when `COPY_ASSESSOR_FIELDS` is on, filled from Parcel_Master `UNITS`, and the QA summary gains a `filled_<field>` count for each staged field.
   - `check_source_fields(master_fc: str, history_fc: str) -> list[str]`: messages for every name in `["APN", "COUNTY", "JURISDICTION"] + copy_fields()` missing from Parcel_Master, and every name in `STAGED_FIELDS()` (other than `SHAPE@`) missing from the history feature class. Empty list means ready.
   - `read_units(history_fc: str, year: int) -> tuple[dict[str, Units], int]`: per-APN sums for that year and the count of APNs that appear more than once. Null values count as 0.
   - `taz_by_oid(master_fc: str, taz_source: str, scratch_gdb: str) -> dict[int, float]`: Parcel_Master OBJECTID to TAZ. Copy the TAZ source into the scratch geodatabase, make inside points with `arcpy.management.FeatureToPoint(..., "INSIDE")`, and `arcpy.analysis.SpatialJoin` them to TAZ with `INTERSECT`. A parcel outside every zone is absent from the dict.
